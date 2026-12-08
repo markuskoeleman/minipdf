@@ -1,0 +1,28 @@
+[package]
+name = "minipdf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+font8x8 = "0.3.1" # Fallback UI font for systems without a system monospace font.
+fontdue = "0.9.4" # Lightweight antialiased glyph rasterization for crisp UI text.
+# Keep MuPDF's optional format/OCR/font stacks disabled. Base-14 fonts are
+# retained so ordinary PDF text still renders without a system font provider.
+mupdf = { version = "=0.8.0", default-features = false, features = ["base14-fonts"] }
+# Direct access to MuPDF's font flags and glyph-cache API. Keep this exactly in sync
+# with the high-level wrapper because the bridge below uses its audited pointer layout.
+mupdf-sys = { version = "=0.8.0", default-features = false }
+
+# Wayland-only build for Hyprland. No X11 backend or GTK decorations.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen"] }
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[target.'cfg(unix)'.dependencies]
+# Used only to silence inherited standard streams in optimized GUI builds.
+libc = "0.2"

@@ -509,12 +509,12 @@ pub(super) fn draw_outline_row(
             matches!(target.anchor, HintAnchor::OutlineRow(index) if index == absolute_index)
         })
     }) {
-        let tag_width = text_width(renderer, &target.label) + 14;
+        let tag_width = text_width(renderer, target.label) + 14;
         let gutter_width = OUTLINE_HINT_GUTTER_PX as i32;
         let label_x = hint_gutter_x + (gutter_width - tag_width).max(0) / 2;
         draw_hint_tag(
             pixels, buffer_width, buffer_height,
-            label_x, row_y as i32, &target.label, typed_prefix,
+            label_x, row_y as i32, target.label, typed_prefix,
             renderer,
         );
     }

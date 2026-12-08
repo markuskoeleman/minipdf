@@ -8,8 +8,79 @@ use super::{
 };
 
 // Keep this exact physical-key order for both page-link and outline hints.
-// The semicolon key is intentionally included as the final label character.
-const HINT_ALPHABET: &[u8] = b"asdfghjklqwertyuiopzxcvbnm;";
+const HINT_ALPHABET: &[u8] = b"jfdksla;ghrueiwovmcnxtyqpzb";
+const KEY_COUNT: usize = HINT_ALPHABET.len();
+pub(super) const MAX_HINT_TARGETS: usize = KEY_COUNT * KEY_COUNT;
+const SAME_HAND_COST: usize = 4;
+const SAME_FINGER_COST: usize = 8;
+const FINGER_MOVEMENT_COST: usize = 4;
+const MAX_PAIR_SCORE: usize =
+    2 * (KEY_COUNT - 1) + SAME_HAND_COST + SAME_FINGER_COST + FINGER_MOVEMENT_COST;
+
+static HINT_PAIRS: [[u8; 2]; MAX_HINT_TARGETS] = ranked_hint_pairs();
+
+// Standard QWERTY finger positions. Left-hand fingers are numbered 0–3.
+const fn finger(key: u8) -> usize {
+    match key {
+        b'q' | b'a' | b'z' => 0,
+        b'w' | b's' | b'x' => 1,
+        b'e' | b'd' | b'c' => 2,
+        b'r' | b'f' | b'v' | b't' | b'g' | b'b' => 3,
+        b'y' | b'h' | b'n' | b'u' | b'j' | b'm' => 4,
+        b'i' | b'k' => 5,
+        b'o' | b'l' => 6,
+        b'p' | b';' => 7,
+        _ => panic!("hint key has no assigned finger"),
+    }
+}
+
+const fn pair_score(first: usize, second: usize) -> usize {
+    let first_finger = finger(HINT_ALPHABET[first]);
+    let second_finger = finger(HINT_ALPHABET[second]);
+    let mut score = first + second;
+    if (first_finger < 4) == (second_finger < 4) {
+        score += SAME_HAND_COST;
+    }
+    if first_finger == second_finger {
+        score += SAME_FINGER_COST;
+        if first != second {
+            score += FINGER_MOVEMENT_COST;
+        }
+    }
+    score
+}
+
+const fn ranked_hint_pairs() -> [[u8; 2]; MAX_HINT_TARGETS] {
+    let mut offsets = [0; MAX_PAIR_SCORE + 1];
+    let mut index = 0;
+    while index < MAX_HINT_TARGETS {
+        offsets[pair_score(index / KEY_COUNT, index % KEY_COUNT)] += 1;
+        index += 1;
+    }
+
+    // Turn the counts into write offsets, then fill in alphabet order to
+    // preserve that order for pairs with the same score.
+    let mut next_offset = 0;
+    let mut score = 0;
+    while score < offsets.len() {
+        let count = offsets[score];
+        offsets[score] = next_offset;
+        next_offset += count;
+        score += 1;
+    }
+
+    let mut pairs = [[0; 2]; MAX_HINT_TARGETS];
+    index = 0;
+    while index < MAX_HINT_TARGETS {
+        let first = index / KEY_COUNT;
+        let second = index % KEY_COUNT;
+        let score = pair_score(first, second);
+        pairs[offsets[score]] = [HINT_ALPHABET[first], HINT_ALPHABET[second]];
+        offsets[score] += 1;
+        index += 1;
+    }
+    pairs
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct PageLink {
@@ -25,7 +96,7 @@ pub(super) enum HintAnchor {
 
 #[derive(Clone)]
 pub(super) struct HintTarget {
-    pub(super) label: String,
+    pub(super) label: &'static str,
     pub(super) destination: LinkDestination,
     pub(super) anchor: HintAnchor,
 }
@@ -43,21 +114,13 @@ pub(super) struct HintState {
     pub(super) targets: Vec<HintTarget>,
 }
 
-pub(super) fn hint_label(index: usize, total: usize) -> String {
-    let mut length = 1usize;
-    let mut capacity = HINT_ALPHABET.len();
-    while capacity < total {
-        length += 1;
-        capacity = capacity.saturating_mul(HINT_ALPHABET.len());
-    }
-
-    let mut value = index;
-    let mut label = vec![HINT_ALPHABET[0]; length];
-    for position in (0..length).rev() {
-        label[position] = HINT_ALPHABET[value % HINT_ALPHABET.len()];
-        value /= HINT_ALPHABET.len();
-    }
-    String::from_utf8(label).unwrap_or_default()
+pub(super) fn hint_label(index: usize, total: usize) -> &'static str {
+    let bytes = if total <= KEY_COUNT {
+        &HINT_ALPHABET[index..=index]
+    } else {
+        &HINT_PAIRS[index]
+    };
+    std::str::from_utf8(bytes).unwrap()
 }
 
 pub(super) fn keycode_letter(key: KeyCode) -> Option<char> {
@@ -238,7 +301,7 @@ pub(super) fn draw_page_hint_overlay(
             {
                 continue;
             }
-            let label_width = text_width(renderer, &target.label) + 14;
+            let label_width = text_width(renderer, target.label) + 14;
             let label_height = renderer.line_height.ceil() as i32 + 6;
             let mut x = offset_x as i32 + bitmap_x.round() as i32 - label_width / 2;
             let mut y = offset_y as i32 + bitmap_y.round() as i32 - label_height / 2;
@@ -256,7 +319,7 @@ pub(super) fn draw_page_hint_overlay(
                 buffer_height,
                 x,
                 y,
-                &target.label,
+                target.label,
                 typed_prefix,
                 renderer,
             );
@@ -270,11 +333,31 @@ mod tests {
 
     #[test]
     fn hint_labels_follow_the_requested_keyboard_order() {
-        let expected = "asdfghjklqwertyuiopzxcvbnm;";
+        let expected = "jfdksla;ghrueiwovmcnxtyqpzb";
         let actual = (0..HINT_ALPHABET.len())
             .map(|index| hint_label(index, HINT_ALPHABET.len()))
             .collect::<Vec<_>>()
             .join("");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn ranked_pairs_favor_home_row_rolls_and_hand_alternation() {
+        let labels: Vec<_> = (0..KEY_COUNT + 1)
+            .map(|index| hint_label(index, KEY_COUNT + 1))
+            .collect();
+        assert_eq!(&labels[..4], ["jf", "fj", "jd", "dj"]);
+        assert!(labels.iter().any(|&label| label == "fd"));
+        assert!(labels.iter().any(|&label| label == "jk"));
+        assert!(!labels.iter().any(|&label| label == "ff" || label == "fg"));
+    }
+
+    #[test]
+    fn all_supported_hint_pairs_are_unique() {
+        let labels: std::collections::HashSet<_> = (0..MAX_HINT_TARGETS)
+            .map(|index| hint_label(index, MAX_HINT_TARGETS))
+            .collect();
+        assert_eq!(labels.len(), MAX_HINT_TARGETS);
+        assert!(labels.iter().all(|label| label.len() == 2));
     }
 }

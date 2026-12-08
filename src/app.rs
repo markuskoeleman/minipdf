@@ -22,7 +22,7 @@ use winit::{
 use super::{
     hints::{
         draw_page_hint_overlay, hint_label, keycode_letter, HintAnchor, HintOrigin, HintState,
-        HintTarget, PageLink,
+        HintTarget, PageLink, MAX_HINT_TARGETS,
     },
     outline::{
         draw_outline_body, draw_outline_overlay, draw_outline_row, ensure_outline_selection_visible,
@@ -805,6 +805,11 @@ impl App {
 
         let mut all_links: Vec<(usize, PageLink)> = Vec::new();
         for page_index in page_indices {
+            let remaining = MAX_HINT_TARGETS - all_links.len();
+            if remaining == 0 {
+                break;
+            }
+
             if self.page_links[page_index].is_none() {
                 let loaded = (|| -> Result<Vec<PageLink>, Box<dyn Error>> {
                     let page = self.document.load_page(page_index as i32)?;
@@ -830,7 +835,9 @@ impl App {
             }
 
             if let Some(links) = self.page_links[page_index].as_ref() {
-                all_links.extend(links.iter().copied().map(|link| (page_index, link)));
+                all_links.extend(
+                    links.iter().take(remaining).copied().map(|link| (page_index, link)),
+                );
             }
         }
 
@@ -877,6 +884,7 @@ impl App {
                     .destination
                     .map(|destination| (state.scroll_offset + offset, destination))
             })
+            .take(MAX_HINT_TARGETS)
             .collect::<Vec<_>>();
 
         let count = targets.len();
@@ -958,7 +966,7 @@ impl App {
                     matched_target = hints
                         .targets
                         .iter()
-                        .find(|target| target.label == hints.typed)
+                        .find(|target| target.label == hints.typed.as_str())
                         .cloned();
                 }
             }

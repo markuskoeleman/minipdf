@@ -10,7 +10,7 @@ A deliberately small, Wayland-only PDF viewer prototype for Hyprland.
 - `n` / `N` (Shift+n): jump to the next / previous search match, wrapping around the document. Search begins on the current page and continues through the document, wrapping to the beginning. Matches are highlighted; the current match uses a stronger highlight. Search uses MuPDF's native page text search and scans incrementally in short event-loop slices, so input remains responsive while results are collected.
 - `f`: show keyboard labels for internal PDF links on the current page (or both visible pages in Book View); type a label to follow it in the current instance.
 - `F` (Shift+f): show the same page-link labels, but open the selected destination in a new minipdf process. Press `Space` before typing a label to open a second instance at the current page instead. This also works on pages without links.
-- Hint labels use the key order `asdfghjklqwertyuiopzxcvbnm;` for both page links and outline entries.
+- Single-character hint labels use the key order `jfdksla;ghrueiwovmcnxtyqpzb` for both page links and outline entries. Two-character hints favor easy-to-reach keys, hand alternation, and home-row rolls. Each hint session labels up to 729 targets.
 - `o`: open the document outline. The outline is a real expandable tree, not a flattened table of contents:
   - `j` / `k`: move through visible entries.
   - `l`: expand a collapsed entry, or move into the first child of an expanded entry.

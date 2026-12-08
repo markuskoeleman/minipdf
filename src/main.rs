@@ -25,7 +25,6 @@ use softbuffer::Context;
 use winit::event_loop::{ControlFlow, EventLoop};
 
 use app::App;
-use outline::convert_outline;
 
 // Release GUI launches should not keep a terminal session attached. When the
 // binary is invoked as the command of a terminal emulator (rather than from an
@@ -165,8 +164,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     startup.page_index = startup.page_index.min(page_count as usize - 1);
 
-    let outline = convert_outline(document.outlines()?);
-
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let context = Context::new(event_loop.owned_display_handle())?;
@@ -176,7 +173,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         path,
         page_count as usize,
         context,
-        outline,
         startup,
     );
     event_loop.run_app(&mut app)?;

@@ -25,7 +25,7 @@ use super::{
         HintTarget, PageLink, MAX_HINT_TARGETS,
     },
     outline::{
-        draw_outline_body, draw_outline_overlay, draw_outline_row, ensure_outline_selection_visible,
+        convert_outline, draw_outline_body, draw_outline_overlay, draw_outline_row, ensure_outline_selection_visible,
         outline_body_rect, outline_row_rect, outline_rows_on_screen, rebuild_outline_rows,
         OutlineData, OutlineState, OUTLINE_BACKGROUND,
     },
@@ -113,10 +113,11 @@ pub(super) struct App {
     pdf_path: PathBuf,
     page_count: usize,
     page_index: usize,
-    outline: OutlineData,
+    outline: Option<OutlineData>,
+    startup_warmup_queued: bool,
     page_links: Vec<Option<Vec<PageLink>>>,
     search: Option<SearchState>,
-    text_renderer: TextRenderer,
+    text_renderer: Option<TextRenderer>,
     mode: UiMode,
     context: Context<OwnedDisplayHandle>,
     window: Option<Rc<Window>>,
@@ -155,7 +156,6 @@ impl App {
         pdf_path: PathBuf,
         page_count: usize,
         context: Context<OwnedDisplayHandle>,
-        outline: OutlineData,
         startup: StartupOptions,
     ) -> Self {
         let mut bold_fonts = synthetic_bold::FontRegistry::default();
@@ -166,10 +166,11 @@ impl App {
             pdf_path,
             page_count,
             page_index: startup.page_index.min(page_count.saturating_sub(1)),
-            outline,
+            outline: None,
+            startup_warmup_queued: false,
             page_links: vec![None; page_count],
             search: None,
-            text_renderer: TextRenderer::new(),
+            text_renderer: None,
             mode: UiMode::Normal,
             context,
             window: None,
@@ -192,6 +193,20 @@ impl App {
             g_sequence_started: None,
             shift_pressed: false,
         }
+    }
+
+    fn initialize_outline(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.outline.is_none() {
+            match self.document.outlines() {
+                Ok(nodes) => self.outline = Some(convert_outline(nodes)),
+                Err(_error) => {
+                    app_log!("minipdf: {_error}");
+                    event_loop.exit();
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn request_redraw(&mut self) {
@@ -579,7 +594,7 @@ impl App {
         let cached = self.cached_page.as_ref();
         let companion = self.cached_companion.as_ref();
         let search = self.search.as_ref();
-        let outline = &self.outline;
+        let outline = || self.outline.as_ref().expect("outline mode requires a loaded outline");
         let mode = &self.mode;
         let text_renderer = &mut self.text_renderer;
         self.damage_rects.clear();
@@ -626,16 +641,17 @@ impl App {
             match mode {
                 UiMode::Normal => {}
                 UiMode::SearchPrompt(prompt) => draw_search_prompt_overlay(
-                    &mut buffer[..], buffer_width, buffer_height, &prompt.query, text_renderer,
+                    &mut buffer[..], buffer_width, buffer_height, &prompt.query,
+                    text_renderer.get_or_insert_with(TextRenderer::new),
                 ),
                 UiMode::Outline(state) => draw_outline_overlay(
                     &mut buffer[..],
                     buffer_width,
                     buffer_height,
-                    outline,
+                    outline(),
                     state,
                     None,
-                    text_renderer,
+                    text_renderer.get_or_insert_with(TextRenderer::new),
                 ),
                 UiMode::Hints(hints) => match &hints.origin {
                     HintOrigin::Page => {
@@ -653,7 +669,7 @@ impl App {
                                 offset_y,
                                 &hints.targets,
                                 &hints.typed,
-                                text_renderer,
+                                text_renderer.get_or_insert_with(TextRenderer::new),
                             );
                         }
                     }
@@ -661,10 +677,10 @@ impl App {
                         &mut buffer[..],
                         buffer_width,
                         buffer_height,
-                        outline,
+                        outline(),
                         state,
                         Some(hints),
-                        text_renderer,
+                        text_renderer.get_or_insert_with(TextRenderer::new),
                     ),
                 },
             }
@@ -672,7 +688,8 @@ impl App {
                 if let Some(search) = search {
                     if let Some(message) = search.message.as_deref() {
                         draw_search_message_overlay(
-                            &mut buffer[..], buffer_width, buffer_height, message, text_renderer,
+                            &mut buffer[..], buffer_width, buffer_height, message,
+                            text_renderer.get_or_insert_with(TextRenderer::new),
                         );
                     }
                 }
@@ -722,7 +739,8 @@ impl App {
                             draw_page_hint_overlay(
                                 &mut buffer[..], buffer_width, buffer_height,
                                 cached, companion, offset_x, offset_y,
-                                &hints.targets, &hints.typed, text_renderer,
+                                &hints.targets, &hints.typed,
+                                text_renderer.get_or_insert_with(TextRenderer::new),
                             );
                         }
                     }
@@ -744,7 +762,7 @@ impl App {
                     );
                     draw_outline_body(
                         &mut buffer[..], buffer_width, buffer_height,
-                        outline, state, hints, text_renderer,
+                        outline(), state, hints, text_renderer.get_or_insert_with(TextRenderer::new),
                     );
                     damage_rects.push(body);
                 }
@@ -761,7 +779,8 @@ impl App {
                         );
                         draw_outline_row(
                             &mut buffer[..], buffer_width, buffer_height,
-                            outline, state, hints, row_index, text_renderer,
+                            outline(), state, hints, row_index,
+                            text_renderer.get_or_insert_with(TextRenderer::new),
                         );
                         damage_rects.push(row_rect);
                     }
@@ -775,7 +794,7 @@ impl App {
                         );
                         draw_outline_body(
                             &mut buffer[..], buffer_width, buffer_height,
-                            outline, state, hints, text_renderer,
+                            outline(), state, hints, text_renderer.get_or_insert_with(TextRenderer::new),
                         );
                         damage_rects.push(body);
                     }
@@ -874,13 +893,14 @@ impl App {
     }
 
     fn load_outline_hints(&mut self, state: OutlineState, open_new_instance: bool) {
+        let outline = self.outline.as_ref().expect("outline mode requires a loaded outline");
         let visible_end = (state.scroll_offset + outline_rows_on_screen(self.window_height()))
             .min(state.visible.len());
         let targets = state.visible[state.scroll_offset..visible_end]
             .iter()
             .enumerate()
             .filter_map(|(offset, row)| {
-                self.outline.nodes[row.node_id]
+                outline.nodes[row.node_id]
                     .destination
                     .map(|destination| (state.scroll_offset + offset, destination))
             })
@@ -1048,6 +1068,7 @@ impl App {
     }
 
     fn handle_outline_key(&mut self, key: KeyCode, event_loop: &ActiveEventLoop) {
+        let outline = self.outline.as_ref().expect("outline mode requires a loaded outline");
         let mut state = match std::mem::replace(&mut self.mode, UiMode::Normal) {
             UiMode::Outline(state) => state,
             other => {
@@ -1114,7 +1135,7 @@ impl App {
                 KeyCode::KeyK => state.selected = state.selected.saturating_sub(1),
                 KeyCode::KeyL => {
                     if let Some(row) = state.visible.get(state.selected).copied() {
-                        let children = &self.outline.nodes[row.node_id].children;
+                        let children = &outline.nodes[row.node_id].children;
                         if !children.is_empty() {
                             if state.expanded.contains(&row.node_id) {
                                 if state
@@ -1127,7 +1148,7 @@ impl App {
                                 }
                             } else {
                                 state.expanded.insert(row.node_id);
-                                rebuild_outline_rows(&self.outline, &mut state);
+                                rebuild_outline_rows(outline, &mut state);
                                 tree_changed = true;
                             }
                         }
@@ -1135,11 +1156,11 @@ impl App {
                 }
                 KeyCode::KeyH => {
                     if let Some(row) = state.visible.get(state.selected).copied() {
-                        let node = &self.outline.nodes[row.node_id];
+                        let node = &outline.nodes[row.node_id];
                         if !node.children.is_empty() && state.expanded.contains(&row.node_id) {
                             // On an expanded section, h collapses it immediately.
                             state.expanded.remove(&row.node_id);
-                            rebuild_outline_rows(&self.outline, &mut state);
+                            rebuild_outline_rows(outline, &mut state);
                             tree_changed = true;
                         } else if let Some(parent_index) = row.parent_visible {
                             // On a child, move to its parent and collapse that
@@ -1147,7 +1168,7 @@ impl App {
                             state.selected = parent_index;
                             if let Some(parent_row) = state.visible.get(parent_index).copied() {
                                 if state.expanded.remove(&parent_row.node_id) {
-                                    rebuild_outline_rows(&self.outline, &mut state);
+                                    rebuild_outline_rows(outline, &mut state);
                                     tree_changed = true;
                                 }
                             }
@@ -1163,7 +1184,7 @@ impl App {
                     let destination = state
                         .visible
                         .get(state.selected)
-                        .and_then(|row| self.outline.nodes[row.node_id].destination);
+                        .and_then(|row| outline.nodes[row.node_id].destination);
                     if let Some(destination) = destination {
                         self.mode = UiMode::Normal;
                         self.change_page(destination.loc.page_number as usize);
@@ -1487,11 +1508,15 @@ impl App {
                 self.request_redraw();
             }
             KeyCode::KeyO => {
-                if self.outline.roots.is_empty() {
+                if !self.initialize_outline(event_loop) {
+                    return;
+                }
+                let outline = self.outline.as_ref().expect("outline was initialized");
+                if outline.roots.is_empty() {
                     app_log!("minipdf: this PDF has no document outline");
                 } else {
                     let state = OutlineState::at_page(
-                        &self.outline,
+                        outline,
                         self.page_index,
                         self.window_height(),
                     );
@@ -1638,6 +1663,21 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.startup_warmup_queued {
+            self.startup_warmup_queued = false;
+            if !self.initialize_outline(event_loop) {
+                return;
+            }
+            self.text_renderer.get_or_insert_with(TextRenderer::new);
+        } else if (self.outline.is_none() || self.text_renderer.is_none())
+            && !self.damage_history.is_empty()
+        {
+            // Give the event loop one nonblocking dispatch after presenting the
+            // first frame, then warm up at its next idle opportunity.
+            self.startup_warmup_queued = true;
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
         self.scan_search_chunk(event_loop);
     }
 }

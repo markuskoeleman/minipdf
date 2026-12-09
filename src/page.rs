@@ -239,38 +239,13 @@ pub(super) fn render_page(
 
     let width = pixmap.width();
     let height = pixmap.height();
-    let components = pixmap.n() as usize;
-    let stride = usize::try_from(pixmap.stride())?;
-    let samples = pixmap.samples();
-
-    if components < 3 {
-        return Err(format!("expected RGB pixmap, got {components} components").into());
-    }
-
-    let expected_len = stride
-        .checked_mul(height as usize)
-        .ok_or("pixmap dimensions overflow")?;
-    let minimum_stride = (width as usize)
-        .checked_mul(components)
-        .ok_or("pixmap row dimensions overflow")?;
-    if stride < minimum_stride || samples.len() < expected_len {
-        return Err("MuPDF returned an incomplete pixmap".into());
-    }
-
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or("pixmap dimensions overflow")?;
-    let mut pixels = Vec::with_capacity(pixel_count);
-    for y in 0..height as usize {
-        let source_row = y * stride;
-        for x in 0..width as usize {
-            let source = source_row + x * components;
-            let red = samples[source] as u32;
-            let green = samples[source + 1] as u32;
-            let blue = samples[source + 2] as u32;
-            pixels.push((red << 16) | (green << 8) | blue);
-        }
-    }
+    let pixels = pack_rgb_pixels(
+        pixmap.samples(),
+        width as usize,
+        height as usize,
+        pixmap.n() as usize,
+        usize::try_from(pixmap.stride())?,
+    )?;
 
     Ok(PageBitmap {
         page: page_index,
@@ -287,6 +262,56 @@ pub(super) fn render_page(
         page_to_bitmap_x,
         page_to_bitmap_y,
     })
+}
+
+fn pack_rgb_pixels(
+    samples: &[u8],
+    width: usize,
+    height: usize,
+    components: usize,
+    stride: usize,
+) -> Result<Vec<u32>, Box<dyn Error>> {
+    if components < 3 {
+        return Err(format!("expected RGB pixmap, got {components} components").into());
+    }
+
+    let expected_len = stride
+        .checked_mul(height)
+        .ok_or("pixmap dimensions overflow")?;
+    let row_bytes = width
+        .checked_mul(components)
+        .ok_or("pixmap row dimensions overflow")?;
+    if stride < row_bytes || samples.len() < expected_len {
+        return Err("MuPDF returned an incomplete pixmap".into());
+    }
+
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or("pixmap dimensions overflow")?;
+    let mut pixels = Vec::with_capacity(pixel_count);
+    if pixel_count == 0 {
+        return Ok(pixels);
+    }
+
+    let rows = samples[..expected_len].chunks_exact(stride);
+    if components == 3 {
+        for row in rows {
+            pixels.extend(row[..row_bytes].chunks_exact(3).map(|rgb| {
+                (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
+            }));
+        }
+    } else {
+        for row in rows {
+            for pixel in row[..row_bytes].chunks_exact(components) {
+                let red = u32::from(pixel[0]);
+                let green = u32::from(pixel[1]);
+                let blue = u32::from(pixel[2]);
+                pixels.push((red << 16) | (green << 8) | blue);
+            }
+        }
+    }
+
+    Ok(pixels)
 }
 
 pub(super) fn book_companion_page_index(page_index: usize, page_count: usize) -> Option<usize> {
@@ -450,6 +475,28 @@ pub(super) fn blit_page_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rgb_packing_skips_row_padding() {
+        let samples = [
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xFF, 0xFF,
+            0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0xFF, 0xFF,
+        ];
+        let pixels = pack_rgb_pixels(&samples, 2, 2, 3, 8).unwrap();
+        assert_eq!(pixels, [0x0012_3456, 0x0078_9ABC, 0x00DE_F011, 0x0022_3344]);
+    }
+
+    #[test]
+    fn rgb_packing_ignores_extra_components() {
+        let samples = [0x12, 0x34, 0x56, 0xFF, 0x78, 0x9A, 0xBC, 0xFF];
+        let pixels = pack_rgb_pixels(&samples, 2, 1, 4, 8).unwrap();
+        assert_eq!(pixels, [0x0012_3456, 0x0078_9ABC]);
+    }
+
+    #[test]
+    fn rgb_packing_accepts_empty_rows_with_zero_stride() {
+        assert!(pack_rgb_pixels(&[], 0, 2, 3, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn book_view_pairs_adjacent_zero_based_pages() {

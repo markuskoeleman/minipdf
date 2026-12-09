@@ -414,8 +414,45 @@ pub(super) fn blit_page_at(
         return;
     }
 
+    let invert_mask = if inverted { RGB_INVERT_MASK } else { 0 };
+    let samples = cached.pixmap.samples();
+    let copy_bytes = copy_width * cached.components;
     let destination = &mut pixels[offset_y * buffer_width..(offset_y + copy_height) * buffer_width];
-    blit_page_rows(destination, buffer_width, cached, offset_x, 0, 0, copy_width, inverted);
+    let source_rows = samples.chunks_exact(cached.stride);
+    for (row, source) in destination.chunks_exact_mut(buffer_width).zip(source_rows) {
+        let target = &mut row[offset_x..offset_x + copy_width];
+        let source = &source[..copy_bytes];
+        if cached.components == 3 {
+            pack_rgb_row(target, source.chunks_exact(3), invert_mask);
+        } else {
+            pack_rgb_row(target, source.chunks_exact(cached.components), invert_mask);
+        }
+    }
+}
+
+pub(super) fn clear_page_margins(
+    pixels: &mut [u32],
+    buffer_width: usize,
+    buffer_height: usize,
+    page: &PageBitmap,
+    offset: (usize, usize),
+    background: u32,
+) {
+    let left = offset.0.min(buffer_width);
+    let top = offset.1.min(buffer_height);
+    let right = (left + page.width as usize).min(buffer_width);
+    let bottom = (top + page.height as usize).min(buffer_height);
+
+    // The following blit overwrites every pixel inside the page. Clear only
+    // the margins so a page turn writes those interior pixels once.
+    let (above, remaining) = pixels.split_at_mut(top * buffer_width);
+    let (middle, below) = remaining.split_at_mut((bottom - top) * buffer_width);
+    above.fill(background);
+    below.fill(background);
+    for row in middle.chunks_exact_mut(buffer_width) {
+        row[..left].fill(background);
+        row[right..].fill(background);
+    }
 }
 
 pub(super) fn restore_page_rect(
@@ -431,38 +468,18 @@ pub(super) fn restore_page_rect(
     let y = page_y.max(rect.y as usize);
     let right = (page_x + page.width as usize).min(rect.x as usize + rect.width.get() as usize);
     let bottom = (page_y + page.height as usize).min(rect.y as usize + rect.height.get() as usize);
-    if x < right && y < bottom {
-        blit_page_rows(
-            &mut pixels[y * buffer_width..bottom * buffer_width],
-            buffer_width, page, x, x - page_x, y - page_y, right - x, inverted,
-        );
+    if x >= right || y >= bottom {
+        return;
     }
-}
-
-#[inline]
-fn blit_page_rows(
-    destination: &mut [u32],
-    buffer_width: usize,
-    page: &PageBitmap,
-    x: usize,
-    source_x: usize,
-    source_y: usize,
-    copy_width: usize,
-    inverted: bool,
-) {
     let invert_mask = if inverted { RGB_INVERT_MASK } else { 0 };
     let samples = page.pixmap.samples();
-    let source_start = source_x * page.components;
-    let source_end = source_start + copy_width * page.components;
-    let source_rows = samples[source_y * page.stride..].chunks_exact(page.stride);
-    for (row, source) in destination.chunks_exact_mut(buffer_width).zip(source_rows) {
-        let target = &mut row[x..x + copy_width];
-        let source = &source[source_start..source_end];
-        if page.components == 3 {
-            pack_rgb_row(target, source.chunks_exact(3), invert_mask);
-        } else {
-            pack_rgb_row(target, source.chunks_exact(page.components), invert_mask);
-        }
+    let source_start = (x - page_x) * page.components;
+    let source_end = (right - page_x) * page.components;
+    for row in y..bottom {
+        let source_row = (row - page_y) * page.stride;
+        let source = &samples[source_row + source_start..source_row + source_end];
+        let target = &mut pixels[row * buffer_width + x..row * buffer_width + right];
+        pack_rgb_row(target, source.chunks_exact(page.components), invert_mask);
     }
 }
 
@@ -601,6 +618,33 @@ mod tests {
         assert_eq!(pixels, [0, 0, 0, 0x0012_3456, 0, 0x00DE_F011]);
         blit_page_at(&mut pixels[..4], 2, 2, &page, 1, 1, true);
         assert_eq!(pixels[3], 0x00ED_CBA9);
+    }
+
+    #[test]
+    fn restoring_a_hint_only_packs_pixels_inside_its_page_intersection() {
+        let samples = [
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44,
+        ];
+        let page = test_page_bitmap(0, 2, 2, &samples);
+        let mut pixels = [0; 16];
+        let rect = BufferRect {
+            x: 2,
+            y: 2,
+            width: std::num::NonZeroU32::new(2).unwrap(),
+            height: std::num::NonZeroU32::new(1).unwrap(),
+        };
+        restore_page_rect(&mut pixels, 4, &page, (1, 1), rect, true);
+        let mut expected = [0; 16];
+        expected[10] = 0x00DD_CCBB;
+        assert_eq!(pixels, expected);
+    }
+
+    #[test]
+    fn clearing_page_margins_leaves_all_page_pixels_for_the_blit() {
+        let page = test_page_bitmap(0, 2, 1, &[0; 6]);
+        let mut pixels = [1; 16];
+        clear_page_margins(&mut pixels, 4, 4, &page, (1, 2), 0);
+        assert_eq!(pixels, [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0]);
     }
 
     #[test]

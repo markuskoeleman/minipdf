@@ -22,8 +22,8 @@ use winit::{
 
 use super::{
     hints::{
-        draw_page_hint_overlay, hint_label, keycode_letter, HintAnchor, HintOrigin, HintState,
-        HintTarget, PageLink, MAX_HINT_TARGETS,
+        draw_page_hint_overlay, hint_label, keycode_letter, restore_page_hint_background,
+        HintAnchor, HintOrigin, HintState, HintTarget, PageLink, MAX_HINT_TARGETS,
     },
     outline::{
         convert_outline, draw_outline_body, draw_outline_overlay, draw_outline_row, ensure_outline_selection_visible,
@@ -31,7 +31,7 @@ use super::{
         OutlineData, OutlineState, OUTLINE_BACKGROUND,
     },
     page::{
-        blit_page_at, book_companion_page_index, detect_content_bounds,
+        blit_page_at, book_companion_page_index, clear_page_margins, detect_content_bounds,
         fitted_page_bitmap_dimensions, next_spread_page, page_offset_for, previous_spread_page,
         render_page, spread_bitmaps_fit, spread_dimensions_fit, PageBitmap,
     },
@@ -61,6 +61,7 @@ enum UiMode {
 enum PendingDamage {
     None,
     Full,
+    PageHints,
     OutlineBody,
     // A small fixed set keeps repeated j/k presses allocation-free, including
     // when a returned Wayland buffer is several frames old.
@@ -71,8 +72,10 @@ fn merge_damage(a: PendingDamage, b: PendingDamage) -> PendingDamage {
     use PendingDamage::*;
     match (a, b) {
         (Full, _) | (_, Full) => Full,
-        (OutlineBody, _) | (_, OutlineBody) => OutlineBody,
         (None, other) | (other, None) => other,
+        (PageHints, PageHints) => PageHints,
+        (PageHints, _) | (_, PageHints) => Full,
+        (OutlineBody, _) | (_, OutlineBody) => OutlineBody,
         (
             OutlineRows { rows: a_rows, len: a_len },
             OutlineRows { rows: b_rows, len: b_len },
@@ -95,6 +98,19 @@ fn merge_damage(a: PendingDamage, b: PendingDamage) -> PendingDamage {
             }
             OutlineRows { rows, len: len as u8 }
         }
+    }
+}
+
+fn damage_for_buffer(requested: PendingDamage, age: u8, history: &[PendingDamage]) -> PendingDamage {
+    if age == 0 || requested == PendingDamage::Full {
+        return PendingDamage::Full;
+    }
+    // Age 1 is the last presented frame. Older buffers also need the
+    // intervening changes, provided the history still covers them.
+    let frames_missing = usize::from(age) - 1;
+    match history.get(..frames_missing) {
+        Some(missing) => missing.iter().copied().fold(requested, merge_damage),
+        None => PendingDamage::Full,
     }
 }
 
@@ -141,8 +157,11 @@ pub(super) struct App {
     // Newest logical frame damage first. Softbuffer buffers commonly have age
     // 1 or 2, but retain a few frames so unusual backend ages remain correct.
     damage_history: Vec<PendingDamage>,
-    // Reused scratch space for the one or two damage rectangles submitted per frame.
+    // Reused scratch space for the damage rectangles submitted per frame.
     damage_rects: Vec<BufferRect>,
+    // All label footprints since the last full logical change. A stale
+    // Wayland buffer may still have labels after the latest frame erased them.
+    page_hint_footprints: Vec<BufferRect>,
     // One small optional rectangle per page. `None` means not analysed yet.
     crop_bounds_cache: Vec<Option<Rect>>,
     invert_colors: bool,
@@ -193,6 +212,7 @@ impl App {
             pending_damage: PendingDamage::Full,
             damage_history: Vec::with_capacity(8),
             damage_rects: Vec::with_capacity(128),
+            page_hint_footprints: Vec::new(),
             crop_bounds_cache: vec![None; page_count],
             invert_colors: startup.invert_colors,
             bold_text: startup.bold_text,
@@ -276,13 +296,26 @@ impl App {
         }
     }
 
-    fn request_mode_redraw(&mut self) {
+    fn request_page_hint_redraw(&mut self) {
+        // A search can put translucent highlights under a label and can show
+        // a status message only in normal mode. Use the complete layer order.
+        if self.search.is_some() {
+            self.request_redraw();
+            return;
+        }
+        self.pending_damage = merge_damage(self.pending_damage, PendingDamage::PageHints);
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn request_hint_redraw(&mut self) {
         match &self.mode {
             UiMode::Outline(_) => self.request_outline_body_redraw(),
             UiMode::Hints(HintState { origin: HintOrigin::Outline(_), .. }) => {
                 self.request_outline_hint_redraw()
             }
-            _ => self.request_redraw(),
+            _ => self.request_page_hint_redraw(),
         }
     }
 
@@ -472,6 +505,7 @@ impl App {
             )?);
             self.cached_companion = None;
             self.book_pair_checked = None;
+            self.pending_damage = PendingDamage::Full;
         }
 
         if !outline_only && self.book_view {
@@ -535,6 +569,7 @@ impl App {
                                             // pixmap dimensions after MuPDF rounding.
                                             if spread_bitmaps_fit(current, &companion, size.width, size.height) {
                                                 self.cached_companion = Some(companion);
+                                                self.pending_damage = PendingDamage::Full;
                                             }
                                         }
                                         Err(_error) => app_log!(
@@ -578,27 +613,20 @@ impl App {
         let buffer_age = buffer.age();
 
         let mut requested = std::mem::replace(&mut self.pending_damage, PendingDamage::None);
-        if !outline_only || requested == PendingDamage::None {
+        let compatible = match requested {
+            PendingDamage::Full => true,
+            PendingDamage::PageHints => !outline_only && self.search.is_none(),
+            PendingDamage::OutlineBody | PendingDamage::OutlineRows { .. } => outline_only,
+            PendingDamage::None => false,
+        };
+        if !compatible {
             requested = PendingDamage::Full;
         }
-
-        // Reconstruct stale buffers. age=1 means the buffer contains the last
-        // presented frame; age=2 means it is missing the previous frame's
-        // damage as well as this frame's change. If its history is unknown,
-        // conservatively repaint the whole surface.
-        let mut effective = requested;
-        if buffer_age == 0 {
-            effective = PendingDamage::Full;
-        } else if buffer_age > 1 {
-            let frames_missing = buffer_age as usize - 1;
-            if frames_missing > self.damage_history.len() {
-                effective = PendingDamage::Full;
-            } else {
-                for previous in self.damage_history.iter().take(frames_missing) {
-                    effective = merge_damage(effective, *previous);
-                }
-            }
+        if requested == PendingDamage::Full {
+            self.page_hint_footprints.clear();
         }
+
+        let effective = damage_for_buffer(requested, buffer_age, &self.damage_history);
 
         let cached = self.cached_page.as_ref();
         let companion = self.cached_companion.as_ref();
@@ -609,17 +637,22 @@ impl App {
         self.damage_rects.clear();
         let damage_rects = &mut self.damage_rects;
 
-        if !outline_only || effective == PendingDamage::Full {
-            let background = if outline_only { OUTLINE_BACKGROUND } else { BACKGROUND };
-            buffer[..].fill(background);
-            // Outline mode is a standalone opaque view. The cached PDF page is
-            // deliberately not copied underneath it. Page-hint mode still uses
-            // the normal PDF bitmap because `outline_only` is false there.
-            if !outline_only {
+        if effective == PendingDamage::Full {
+            if outline_only {
+                buffer[..].fill(OUTLINE_BACKGROUND);
+            } else {
                 if let Some(cached) = cached {
-                    let (offset_x, offset_y) = page_offset_for(
+                    let offset = page_offset_for(
                         cached, cached, companion, buffer_width, buffer_height,
                     );
+                    if companion.is_none() {
+                        clear_page_margins(
+                            &mut buffer, buffer_width, buffer_height, cached, offset, BACKGROUND,
+                        );
+                    } else {
+                        buffer[..].fill(BACKGROUND);
+                    }
+                    let (offset_x, offset_y) = offset;
                     blit_page_at(
                         &mut buffer[..], buffer_width, buffer_height, cached, offset_x, offset_y,
                         self.invert_colors,
@@ -665,25 +698,7 @@ impl App {
                     text_renderer.get_or_insert_with(TextRenderer::new),
                 ),
                 UiMode::Hints(hints) => match &hints.origin {
-                    HintOrigin::Page => {
-                        if let Some(cached) = cached {
-                            let (offset_x, offset_y) = page_offset_for(
-                                cached, cached, companion, buffer_width, buffer_height,
-                            );
-                            draw_page_hint_overlay(
-                                &mut buffer[..],
-                                buffer_width,
-                                buffer_height,
-                                cached,
-                                companion,
-                                offset_x,
-                                offset_y,
-                                &hints.targets,
-                                &hints.typed,
-                                text_renderer.get_or_insert_with(TextRenderer::new),
-                            );
-                        }
-                    }
+                    HintOrigin::Page => {}
                     HintOrigin::Outline(state) => draw_outline_overlay(
                         &mut buffer[..],
                         buffer_width,
@@ -706,6 +721,13 @@ impl App {
                 }
             }
             damage_rects.push(full_damage_rect(buffer_width, buffer_height)?);
+        } else if effective == PendingDamage::PageHints {
+            if let Some(cached) = cached {
+                restore_page_hint_background(
+                    &mut buffer, buffer_width, buffer_height, cached, companion,
+                    &self.page_hint_footprints, self.invert_colors, BACKGROUND,
+                );
+            }
         } else {
             let outline_state_and_hints = match mode {
                 UiMode::Outline(state) => Some((state, None)),
@@ -717,53 +739,7 @@ impl App {
             };
 
             let Some((state, hints)) = outline_state_and_hints else {
-                // A partial outline request can never safely be applied to a
-                // non-outline frame. Fall back to a complete frame if modes
-                // changed between the input event and this redraw.
-                buffer[..].fill(if outline_only { OUTLINE_BACKGROUND } else { BACKGROUND });
-                if !outline_only {
-                    if let Some(cached) = cached {
-                        let (offset_x, offset_y) = page_offset_for(
-                            cached, cached, companion, buffer_width, buffer_height,
-                        );
-                        blit_page_at(
-                            &mut buffer[..], buffer_width, buffer_height,
-                            cached, offset_x, offset_y,
-                            self.invert_colors,
-                        );
-                        if let Some(companion) = companion {
-                            let (other_x, other_y) = page_offset_for(
-                                companion, cached, Some(companion), buffer_width, buffer_height,
-                            );
-                            blit_page_at(
-                                &mut buffer[..], buffer_width, buffer_height,
-                                companion, other_x, other_y,
-                                self.invert_colors,
-                            );
-                        }
-                    }
-                }
-                if let UiMode::Hints(hints) = mode {
-                    if matches!(&hints.origin, HintOrigin::Page) {
-                        if let Some(cached) = cached {
-                            let (offset_x, offset_y) = page_offset_for(
-                                cached, cached, companion, buffer_width, buffer_height,
-                            );
-                            draw_page_hint_overlay(
-                                &mut buffer[..], buffer_width, buffer_height,
-                                cached, companion, offset_x, offset_y,
-                                &hints.targets, &hints.typed,
-                                text_renderer.get_or_insert_with(TextRenderer::new),
-                            );
-                        }
-                    }
-                }
-                damage_rects.push(full_damage_rect(buffer_width, buffer_height)?);
-                window.pre_present_notify();
-                buffer.present_with_damage(&damage_rects[..])?;
-                self.damage_history.insert(0, requested);
-                self.damage_history.truncate(8);
-                return Ok(());
+                unreachable!("partial outline damage requires outline mode");
             };
 
             match effective {
@@ -812,7 +788,24 @@ impl App {
                         damage_rects.push(body);
                     }
                 }
-                PendingDamage::Full | PendingDamage::None => unreachable!("handled above"),
+                _ => unreachable!("handled above"),
+            }
+        }
+
+        if let (UiMode::Hints(HintState { origin: HintOrigin::Page, targets, typed, .. }), Some(page)) =
+            (mode, cached)
+        {
+            let (x, y) = page_offset_for(page, page, companion, buffer_width, buffer_height);
+            draw_page_hint_overlay(
+                &mut buffer, buffer_width, buffer_height, page, companion, x, y,
+                targets, typed, text_renderer.get_or_insert_with(TextRenderer::new),
+                &mut self.page_hint_footprints,
+            );
+        }
+        if effective == PendingDamage::PageHints {
+            damage_rects.extend_from_slice(&self.page_hint_footprints);
+            if damage_rects.is_empty() {
+                return Ok(());
             }
         }
 
@@ -902,7 +895,7 @@ impl App {
             typed: String::new(),
             targets,
         });
-        self.request_redraw();
+        self.request_page_hint_redraw();
     }
 
     fn load_outline_hints(&mut self, state: OutlineState, open_new_instance: bool) {
@@ -979,7 +972,7 @@ impl App {
                 app_log!("minipdf: could not open a new instance here: {_error}");
             }
             self.mode = mode_from_hint_origin(hint_state.origin);
-            self.request_mode_redraw();
+            self.request_hint_redraw();
             return;
         }
 
@@ -1022,13 +1015,13 @@ impl App {
                         self.mode = mode_from_hint_origin(hint_state.origin);
                     }
                 }
-                self.request_mode_redraw();
+                self.request_hint_redraw();
             } else {
                 self.mode = UiMode::Normal;
                 let source = self.page_index;
                 self.change_page(target.destination.loc.page_number as usize);
                 if self.page_index == source {
-                    self.request_redraw();
+                    self.request_page_hint_redraw();
                 } else {
                     self.jump_history.truncate(self.jump_history_index);
                     if self.jump_history.capacity() == 0 {
@@ -1042,7 +1035,7 @@ impl App {
                 }
             }
         } else if changed {
-            self.request_mode_redraw();
+            self.request_hint_redraw();
         }
     }
 
@@ -1053,7 +1046,7 @@ impl App {
         } else {
             self.mode = old_mode;
         }
-        self.request_mode_redraw();
+        self.request_hint_redraw();
     }
 
     fn spawn_at_destination(&self, destination: LinkDestination) -> Result<(), Box<dyn Error>> {
@@ -1761,5 +1754,16 @@ mod tests {
         let rows = outline_rows_damage(1, Some(2));
         assert_eq!(merge_damage(rows, PendingDamage::OutlineBody), PendingDamage::OutlineBody);
         assert_eq!(merge_damage(rows, PendingDamage::Full), PendingDamage::Full);
+    }
+
+    #[test]
+    fn page_hint_damage_can_be_replayed_over_other_hint_frames() {
+        use PendingDamage::{Full, OutlineBody, PageHints};
+        assert_eq!(damage_for_buffer(PageHints, 1, &[]), PageHints);
+        assert_eq!(damage_for_buffer(PageHints, 3, &[PageHints, PageHints]), PageHints);
+        assert_eq!(damage_for_buffer(PageHints, 0, &[PageHints]), Full);
+        assert_eq!(damage_for_buffer(PageHints, 3, &[PageHints]), Full);
+        assert_eq!(damage_for_buffer(PageHints, 3, &[PageHints, Full]), Full);
+        assert_eq!(damage_for_buffer(PageHints, 2, &[OutlineBody]), Full);
     }
 }

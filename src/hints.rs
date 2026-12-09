@@ -6,8 +6,8 @@ use winit::keyboard::KeyCode;
 
 use super::{
     outline::OutlineState,
-    page::{page_offset_for, PageBitmap},
-    paint::{draw_text, fill_rect, text_width, TextRenderer},
+    page::{page_offset_for, restore_page_rect, PageBitmap},
+    paint::{draw_text, fill_rect, restore_base_rect, text_width, TextRenderer},
 };
 
 // Keep this exact physical-key order for both page-link and outline hints.
@@ -361,6 +361,30 @@ pub(super) fn draw_page_hint_overlay(
             }) {
                 footprints.push(rect);
             }
+        }
+    }
+}
+
+pub(super) fn restore_page_hint_background(
+    pixels: &mut [u32],
+    buffer_width: usize,
+    buffer_height: usize,
+    current: &PageBitmap,
+    companion: Option<&PageBitmap>,
+    footprints: &[BufferRect],
+    inverted: bool,
+    background: u32,
+) {
+    let current_offset = page_offset_for(current, current, companion, buffer_width, buffer_height);
+    let other = companion.map(|page| {
+        let offset = page_offset_for(page, current, companion, buffer_width, buffer_height);
+        (page, offset)
+    });
+    for &rect in footprints {
+        restore_base_rect(pixels, buffer_width, buffer_height, rect, background);
+        restore_page_rect(pixels, buffer_width, current, current_offset, rect, inverted);
+        if let Some((page, offset)) = other {
+            restore_page_rect(pixels, buffer_width, page, offset, rect, inverted);
         }
     }
 }

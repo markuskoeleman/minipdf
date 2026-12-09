@@ -69,7 +69,7 @@ The dependency features are intentionally restricted:
 
 - `mupdf` disables its default optional format, OCR, and system-font feature set; `base14-fonts` is retained so ordinary PDF text has the standard fallback fonts available.
 - `winit` and `softbuffer` are built with Wayland enabled and X11/KMS disabled.
-- `softbuffer` exposes a CPU-writable `u32` presentation buffer. On Wayland, presentation can use shared-memory buffers without a client-side image copy. Outline updates use `Buffer::age()` to reconstruct stale buffers and `present_with_damage()` to submit only changed regions; page changes remain full-frame updates. No GPU rendering stack is used by this prototype.
+- `softbuffer` exposes a CPU-writable `u32` presentation buffer. On Wayland, presentation can use shared-memory buffers without a client-side image copy. Outline updates and page-link hints use buffer age to reconstruct stale buffers and submit changed regions. Page changes and link hints shown while a search is active use full-frame updates. No GPU rendering stack is used by this prototype.
 - `fontdue` rasterizes and caches antialiased UI glyphs from an installed monospace TrueType font. `ttf-dejavu` provides the default Arch font path; `MINIPDF_FONT=/path/to/font.ttf` can select a different font. If no supported system font is found, the UI uses larger double-size `font8x8` fallback glyphs. UI fonts do not participate in PDF page rendering.
 
 This is a starting point, not yet a full Zathura replacement. In particular, PDFs that rely on unusual external fonts may benefit from enabling MuPDF's `system-fonts` feature later. MuPDF and the `mupdf` Rust wrapper are AGPL-3.0; check the licensing implications before distributing a binary or incorporating it into another project.

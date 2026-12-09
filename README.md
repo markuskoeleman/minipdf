@@ -3,34 +3,91 @@
 A minimal keyboard driven pdf viewer I use for my math degree.
 
 ## keybinds
-- `j` / `k`: next / previous page in the normal viewer. When a two-page spread is actually visible, they advance / retreat by one spread; if the window is too narrow and Book View falls back to one page, they retain normal one-page movement.
-- `w`: toggle adaptive Book View. Each page is independently fitted to the same maximum size it would have in single-page mode (using cropped bounds when `c` is enabled). A spread is shown only when both independently maximized pages fit side by side; neither page is reduced to force a spread. Otherwise the current page stays at its normal size. Page pairs remain 1–2, 3–4, and so on.
-- `gg` (two `g` presses within one second): jump to the first page; `G` (Shift+g): jump to the last page, like Vim.
-- `/`: open the minimal search prompt. Type a query and press `Enter` to search the PDF; `Backspace` edits the query and `Esc` cancels the prompt. After a search has been submitted, `Esc` in normal view clears all search highlights/results and stops any remaining scan.
-- `n` / `N` (Shift+n): jump to the next / previous search match, wrapping around the document. Search begins on the current page and continues through the document, wrapping to the beginning. Matches are highlighted; the current match uses a stronger highlight. Search uses MuPDF's native page text search and scans incrementally in short event-loop slices, so input remains responsive while results are collected.
-- `f`: show keyboard labels for internal PDF links on the current page (or both visible pages in Book View); type a label to follow it in the current instance.
-- `Ctrl+o` / `Ctrl+i`: go backward / forward through `f` jump history in the normal viewer. Each window keeps up to 32 page-changing jumps from page links and outline labels. A new `f` jump after going back discards the forward history.
-- `F` (Shift+f): show the same page-link labels, but open the selected destination in a new minipdf process. Press `Space` before typing a label to open a second instance at the current page instead. This also works on pages without links.
-- Single-character hint labels use the key order `jfdksla;ghrueiwovmcnxtyqpzb` for both page links and outline entries. Two-character hints favor easy-to-reach keys, hand alternation, and home-row rolls. Each hint session labels up to 729 targets.
-- `o`: open the document outline. The outline is a real expandable tree, not a flattened table of contents:
-  - `j` / `k`: move through visible entries.
-  - `l`: expand a collapsed entry, or move into the first child of an expanded entry.
-  - `h`: collapse the selected expanded entry immediately; from a child, move to its parent and collapse that section in the same keypress.
-  - `Enter`: navigate to the selected entry.
-  - `gg` / `G`: select the first / last visible outline entry.
-  - `f` / `F`: show labels for navigable entries currently visible in the outline; follow in this instance / open a new instance. Labels occupy a fixed gutter immediately before titles, so titles never shift when hints appear.
-  - `Esc` / `o`: close the outline.
-- `Esc` cancels link hints and returns to the view they were opened from; it closes the outline when the outline is open; after a submitted search, it clears the search results/highlights. With no active interaction or search, it does nothing. Use `q` to quit. `Backspace` removes the last typed hint character.
-- `i`: toggle RGB color inversion for the PDF page.
-- `b`: toggle MuPDF synthetic bold for PDF text. MuPDF expands FreeType glyph outlines before rasterization; the page is rendered through the ordinary native pixmap path.
-- `c`: toggle automatic margin trimming. The first activation analyses each page once using a tiny grayscale preview and caches only its content rectangle.
-- `q`: quit.
-- In single-page mode, the full page or trimmed content rectangle is fitted to the available window area and centered. In Book View, each page is fitted independently to that same single-page maximum. The companion is measured before rasterization and is rendered only if the two actual-size bitmaps plus the gutter fit; pages may have different scales and are never shrunk just to force a spread.
-- Pure-black background; no intentional top/bottom page padding (a small horizontal gutter remains).
-- No menus, toolbar, status bar, GTK, egui, wgpu, or continuous redraw loop.
-- Each visible page retains MuPDF's RGB pixmap. When drawing the PDF view, minipdf packs the RGB rows directly into Softbuffer's `0x00RRGGBB` window buffer. In outline mode, moving the selection redraws only the previous and new rows. Structural outline changes redraw the outline body. Closing the outline reuses the rendered page.
-- The outline is an opaque full-window view (the PDF page is not visible underneath it). On first use, it is extracted into a compact node arena with parent/child IDs. Its visible-row projection is rebuilt only on expand/collapse, without cloning titles or path vectors. Opening the outline selects the closest outline destination at or before the current page and expands its ancestors. Page link annotations are loaded lazily and cached per page.
-- `F` starts another instance of the current executable with the same PDF path and current `i`, `b`, `c`, and Book View settings. It passes the destination page using the one-based `--page N` argument; in page-link hint mode, `Space` starts a sibling instance on the current page.
+
+## Normal viewer
+
+| Key | Action | Behavior |
+|---|---|---|
+| `j` / `k` | Next / previous page | Moves by one spread when a two-page spread is visible; otherwise moves by one page. |
+| `w` | Toggle Book View | Displays two independently maximized pages side by side only when both fit. Falls back to single-page view otherwise. Page pairs remain 1–2, 3–4, etc. |
+| `gg` | First page | Two `g` presses within one second. |
+| `G` | Last page | Vim-style navigation (`Shift+g`). |
+| `/` | Search | Opens the minimal search prompt. |
+| `n` / `N` | Next / previous match | Navigates search matches, wrapping around the document. |
+| `f` | Follow internal link | Shows keyboard labels for internal PDF links on all visible pages. |
+| `F` | Open link in new instance | Shows link labels and opens the selected destination in a new minipdf process. |
+| `Ctrl+o` | Jump backward | Moves backward through jump history. |
+| `Ctrl+i` | Jump forward | Moves forward through jump history. |
+| `o` | Open outline | Opens the expandable document outline. |
+| `i` | Invert colors | Toggles RGB color inversion. |
+| `b` | Synthetic bold | Toggles MuPDF synthetic bold for PDF text. |
+| `c` | Trim margins | Toggles automatic margin trimming. |
+| `Esc` | Cancel / clear | Cancels hints, closes the outline or search prompt, or clears submitted search results and stops scanning. Otherwise does nothing. |
+| `q` | Quit | Closes the viewer. |
+
+## Outline controls
+
+| Key | Action | Behavior |
+|---|---|---|
+| `j` / `k` | Next / previous entry | Moves through visible outline entries. |
+| `l` | Expand / descend | Expands a collapsed entry or moves into the first child of an expanded entry. |
+| `h` | Collapse / ascend | Collapses the selected expanded entry. From a child, moves to its parent and collapses it in the same keypress. |
+| `Enter` | Navigate | Jumps to the selected entry's destination. |
+| `gg` | First entry | Selects the first visible entry. |
+| `G` | Last entry | Selects the last visible entry. |
+| `f` | Follow outline label | Shows labels for visible navigable entries and follows the selected destination in the current instance. |
+| `F` | Open in new instance | Shows outline labels and opens the selected destination in a new instance. |
+| `Esc` / `o` | Close outline | Returns to the PDF viewer. |
+
+## Search, hints and jump behavior
+
+| Feature | Behavior |
+|---|---|
+| Search submission | Type a query after pressing `/` and press `Enter` to search. |
+| Search editing | `Backspace` edits the query; `Esc` cancels the prompt. |
+| Search order | Starts on the current page and continues through the document, wrapping to the beginning. |
+| Search highlighting | All matches are highlighted, with a stronger highlight for the current match. |
+| Search implementation | Uses MuPDF's native page text search in short event-loop slices to keep input responsive. |
+| Single-character hints | Uses the key order `jfdksla;ghrueiwovmcnxtyqpzb` for both page links and outline entries. |
+| Two-character hints | Favors easy-to-reach keys, hand alternation, and home-row rolls. |
+| Hint capacity | Up to 729 targets per session. |
+| Hint editing | `Backspace` removes the last typed hint character. |
+| Hint cancellation | `Esc` cancels hints and returns to the originating view. |
+| Outline hint placement | Labels occupy a fixed gutter immediately before titles, preventing title movement. |
+| Jump history | Each window retains up to 32 page-changing jumps from page links and outline labels. |
+| Forward history | A new `f` jump after going backward discards forward history. |
+| Duplicate instance | Press `F` followed by `Space` before typing a label in the normal viewer to open a second instance at the current page, even on pages without links. |
+| Instance inheritance | New instances inherit the PDF path and current `i`, `b`, `c`, and Book View settings. |
+| Destination argument | New instances use the one-based `--page N` argument. |
+
+## Rendering and implementation
+
+| Feature | Description |
+|---|---|
+| Single-page fitting | Fits the full page or trimmed content rectangle to the available window area and centers it. |
+| Adaptive Book View | Fits each page independently to the same maximum size it would have in single-page mode, respecting cropped bounds when enabled. |
+| Spread eligibility | Displays a spread only when both independently maximized pages plus the gutter fit side by side. |
+| Spread scaling | Pages may have different scales. Neither page is reduced to force a spread. |
+| Companion measurement | Measures the companion page before rasterization and renders it only if the spread fits. |
+| Background | Pure black. |
+| Padding | No intentional top/bottom page padding; a small horizontal gutter remains. |
+| Minimal interface | No menus, toolbar, or status bar. |
+| Dependencies | No GTK, egui, or wgpu. |
+| Redraw model | No continuous redraw loop. |
+| Page pixmaps | Each visible page retains MuPDF's RGB pixmap. |
+| Window rendering | Packs RGB rows directly into Softbuffer's `0x00RRGGBB` window buffer. |
+| Synthetic bold | MuPDF expands FreeType glyph outlines before rasterization through the ordinary native pixmap path. |
+| Margin trimming | On first activation, analyzes each page once using a tiny grayscale preview and caches only its content rectangle. |
+| Outline presentation | Opaque full-window view; the PDF page is not visible underneath. |
+| Outline structure | A real expandable tree rather than a flattened table of contents. |
+| Outline storage | Lazily extracted into a compact node arena with parent/child IDs. |
+| Outline projection | Rebuilt only on expansion or collapse, without cloning titles or path vectors. |
+| Outline initial selection | Selects the closest outline destination at or before the current page and expands its ancestors. |
+| Outline selection redraw | Redraws only the previous and newly selected rows. |
+| Outline structural redraw | Redraws the outline body when the tree structure changes. |
+| Outline closing | Reuses the previously rendered PDF page. |
+| Link caching | Page link annotations are loaded lazily and cached per page. |
+| Process spawning | Starts another instance of the current executable when opening a destination in a new window. |
 
 ## Build on Arch Linux
 

@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     error::Error,
     num::NonZeroU32,
     path::PathBuf,
@@ -44,6 +45,7 @@ use super::{
 };
 
 const BACKGROUND: u32 = 0x0000_0000;
+const JUMP_HISTORY_LIMIT: usize = 32;
 
 enum UiMode {
     Normal,
@@ -113,6 +115,10 @@ pub(super) struct App {
     pdf_path: PathBuf,
     page_count: usize,
     page_index: usize,
+    jump_history: VecDeque<usize>,
+    // At len(), the viewer is at the newest position, beyond the saved sources.
+    jump_history_index: usize,
+    jump_end_page: usize,
     outline: Option<OutlineData>,
     startup_warmup_queued: bool,
     page_links: Vec<Option<Vec<PageLink>>>,
@@ -148,6 +154,7 @@ pub(super) struct App {
     // Vim-style navigation: `gg` is a timed two-key sequence; Shift+g jumps to the end.
     g_sequence_started: Option<Instant>,
     shift_pressed: bool,
+    control_pressed: bool,
 }
 
 impl App {
@@ -166,6 +173,9 @@ impl App {
             pdf_path,
             page_count,
             page_index: startup.page_index.min(page_count.saturating_sub(1)),
+            jump_history: VecDeque::new(),
+            jump_history_index: 0,
+            jump_end_page: 0,
             outline: None,
             startup_warmup_queued: false,
             page_links: vec![None; page_count],
@@ -192,6 +202,7 @@ impl App {
             timing_enabled: std::env::var_os("MINIPDF_TIMING").is_some(),
             g_sequence_started: None,
             shift_pressed: false,
+            control_pressed: false,
         }
     }
 
@@ -1012,8 +1023,21 @@ impl App {
                 self.request_mode_redraw();
             } else {
                 self.mode = UiMode::Normal;
+                let source = self.page_index;
                 self.change_page(target.destination.loc.page_number as usize);
-                self.request_redraw();
+                if self.page_index == source {
+                    self.request_redraw();
+                } else {
+                    self.jump_history.truncate(self.jump_history_index);
+                    if self.jump_history.capacity() == 0 {
+                        self.jump_history.reserve_exact(JUMP_HISTORY_LIMIT);
+                    }
+                    if self.jump_history.len() == JUMP_HISTORY_LIMIT {
+                        self.jump_history.pop_front();
+                    }
+                    self.jump_history.push_back(source);
+                    self.jump_history_index = self.jump_history.len();
+                }
             }
         } else if changed {
             self.request_mode_redraw();
@@ -1476,6 +1500,17 @@ impl App {
                 };
                 self.change_page(previous);
             }
+            KeyCode::KeyI if self.control_pressed => {
+                if self.jump_history_index < self.jump_history.len() {
+                    self.jump_history_index += 1;
+                    let page = self
+                        .jump_history
+                        .get(self.jump_history_index)
+                        .copied()
+                        .unwrap_or(self.jump_end_page);
+                    self.change_page(page);
+                }
+            }
             KeyCode::KeyI => {
                 self.invert_colors = !self.invert_colors;
                 if let Some(cached) = self.cached_page.as_mut() {
@@ -1506,6 +1541,15 @@ impl App {
                 self.cached_companion = None;
                 self.book_pair_checked = None;
                 self.request_redraw();
+            }
+            KeyCode::KeyO if self.control_pressed => {
+                if self.jump_history_index > 0 {
+                    if self.jump_history_index == self.jump_history.len() {
+                        self.jump_end_page = self.page_index;
+                    }
+                    self.jump_history_index -= 1;
+                    self.change_page(self.jump_history[self.jump_history_index]);
+                }
             }
             KeyCode::KeyO => {
                 if !self.initialize_outline(event_loop) {
@@ -1621,11 +1665,13 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.shift_pressed = modifiers.state().contains(ModifiersState::SHIFT);
+                self.control_pressed = modifiers.state().contains(ModifiersState::CONTROL);
             }
             WindowEvent::Focused(false) => {
                 // Do not carry a half-entered command or hint sequence across focus changes.
                 self.g_sequence_started = None;
                 self.shift_pressed = false;
+                self.control_pressed = false;
                 if matches!(&self.mode, UiMode::Hints(_)) {
                     self.cancel_hints();
                 } else if matches!(&self.mode, UiMode::SearchPrompt(_)) {

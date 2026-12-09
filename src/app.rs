@@ -31,9 +31,9 @@ use super::{
         OutlineData, OutlineState, OUTLINE_BACKGROUND,
     },
     page::{
-        blit_page_at, book_companion_page_index, clear_page_margins, detect_content_bounds,
-        fitted_page_bitmap_dimensions, next_spread_page, page_offset_for, previous_spread_page,
-        render_page, spread_bitmaps_fit, spread_dimensions_fit, PageBitmap,
+        blit_page_at, book_companion_page_index, clear_page_margins, clear_spread_margins,
+        detect_content_bounds, next_spread_page, page_offset_for, previous_spread_page,
+        render_page, spread_bitmaps_fit, spread_dimensions_fit, PageBitmap, PageFit,
     },
     paint::{restore_base_rect, TextRenderer},
     search::{
@@ -136,7 +136,6 @@ pub(super) struct App {
     jump_history_index: usize,
     jump_end_page: usize,
     outline: Option<OutlineData>,
-    startup_warmup_queued: bool,
     page_links: Vec<Option<Vec<PageLink>>>,
     search: Option<SearchState>,
     text_renderer: Option<TextRenderer>,
@@ -196,8 +195,7 @@ impl App {
             jump_history_index: 0,
             jump_end_page: 0,
             outline: None,
-            startup_warmup_queued: false,
-            page_links: vec![None; page_count],
+            page_links: Vec::new(),
             search: None,
             text_renderer: None,
             mode: UiMode::Normal,
@@ -213,7 +211,7 @@ impl App {
             damage_history: Vec::with_capacity(8),
             damage_rects: Vec::with_capacity(128),
             page_hint_footprints: Vec::new(),
-            crop_bounds_cache: vec![None; page_count],
+            crop_bounds_cache: Vec::new(),
             invert_colors: startup.invert_colors,
             bold_text: startup.bold_text,
             crop_enabled: startup.crop_enabled,
@@ -327,11 +325,7 @@ impl App {
             // instead of rerendering both pages.
             let can_reuse_spread = self.book_view
                 && self.cached_page.as_ref().map(|page| page.page) == Some(self.page_index)
-                && self.cached_companion.as_ref().map_or(false, |page| {
-                    page.page == next
-                        && (page.scale - page.single_page_scale).abs()
-                            <= page.single_page_scale.abs().max(1.0) * 0.0001
-                });
+                && self.cached_companion.as_ref().map(|page| page.page) == Some(next);
             self.page_index = next;
             if can_reuse_spread {
                 std::mem::swap(&mut self.cached_page, &mut self.cached_companion);
@@ -350,12 +344,15 @@ impl App {
         page_index: usize,
         page: &Page,
         page_bounds: Rect,
-    ) -> Result<Option<Rect>, Box<dyn Error>> {
+    ) -> Option<Rect> {
         if !self.crop_enabled {
-            return Ok(None);
+            return None;
+        }
+        if self.crop_bounds_cache.is_empty() {
+            self.crop_bounds_cache.resize(self.page_count, None);
         }
         if let Some(bounds) = self.crop_bounds_cache[page_index] {
-            return Ok(Some(bounds));
+            return Some(bounds);
         }
 
         let bounds = match detect_content_bounds(page, page_bounds) {
@@ -369,30 +366,7 @@ impl App {
             }
         };
         self.crop_bounds_cache[page_index] = Some(bounds);
-        Ok(Some(bounds))
-    }
-
-    fn effective_page_geometry(
-        &mut self,
-        page_index: usize,
-    ) -> Result<(Rect, bool), Box<dyn Error>> {
-        let page = self.document.load_page(page_index as i32)?;
-        let page_bounds = page.bounds()?;
-        let crop_bounds = self.page_crop_bounds(page_index, &page, page_bounds)?;
-        let crop_applied = crop_bounds.map_or(false, |crop| {
-            (crop.x0 - page_bounds.x0).abs() > 0.01
-                || (crop.y0 - page_bounds.y0).abs() > 0.01
-                || (crop.x1 - page_bounds.x1).abs() > 0.01
-                || (crop.y1 - page_bounds.y1).abs() > 0.01
-        });
-        let render_bounds = if crop_applied {
-            crop_bounds.unwrap_or(page_bounds)
-        } else {
-            page_bounds
-        };
-        // Font preparation is deferred until we know the companion will actually
-        // be rendered. A spread that cannot fit should not scan its fonts.
-        Ok((render_bounds, crop_applied))
+        Some(bounds)
     }
 
     fn render_page_bitmap(
@@ -400,12 +374,14 @@ impl App {
         page_index: usize,
         viewport_width: u32,
         viewport_height: u32,
-        scale_override: Option<f32>,
+        measured: Option<(Page, PageFit)>,
     ) -> Result<PageBitmap, Box<dyn Error>> {
         #[cfg(debug_assertions)]
         let render_started = self.timing_enabled.then(Instant::now);
-        let page = self.document.load_page(page_index as i32)?;
-        let page_bounds = page.bounds()?;
+        let (page, fit) = match measured {
+            Some((page, fit)) => (page, Some(fit)),
+            None => (self.document.load_page(page_index as i32)?, None),
+        };
 
         #[cfg(debug_assertions)]
         let font_scan_started = self.timing_enabled.then(Instant::now);
@@ -420,8 +396,20 @@ impl App {
         #[cfg(debug_assertions)]
         let crop_started = self.timing_enabled.then(Instant::now);
         #[cfg(debug_assertions)]
-        let crop_was_cached = self.crop_bounds_cache[page_index].is_some();
-        let crop_bounds = self.page_crop_bounds(page_index, &page, page_bounds)?;
+        let crop_was_cached = self
+            .crop_bounds_cache
+            .get(page_index)
+            .is_some_and(Option::is_some);
+        let fit = match fit {
+            Some(fit) => fit,
+            None => {
+                let page_bounds = page.bounds()?;
+                PageFit::new(
+                    page_bounds,
+                    self.page_crop_bounds(page_index, &page, page_bounds),
+                )
+            }
+        };
         #[cfg(debug_assertions)]
         let crop_analysis_ms = if self.crop_enabled && !crop_was_cached {
             crop_started
@@ -435,14 +423,12 @@ impl App {
         let raster_started = self.timing_enabled.then(Instant::now);
         let rendered = render_page(
             &page,
-            page_bounds,
+            fit,
             page_index,
             viewport_width,
             viewport_height,
-            crop_bounds,
             self.crop_enabled,
             self.bold_text,
-            scale_override,
         )?;
         #[cfg(debug_assertions)]
         if let Some(started) = render_started {
@@ -450,11 +436,10 @@ impl App {
                 .map(|raster| raster.elapsed().as_secs_f64() * 1000.0)
                 .unwrap_or(0.0);
             app_log!(
-                "minipdf: page {} (bold={}, crop={}, scale_override={}) font_scan={:.1}ms crop_analysis={:.1}ms raster={:.1}ms total={:.1}ms",
+                "minipdf: page {} (bold={}, crop={}) font_scan={:.1}ms crop_analysis={:.1}ms raster={:.1}ms total={:.1}ms",
                 page_index + 1,
                 self.bold_text,
                 self.crop_enabled,
-                scale_override.is_some(),
                 font_scan_ms,
                 crop_analysis_ms,
                 raster_ms,
@@ -462,6 +447,110 @@ impl App {
             );
         }
         Ok(rendered)
+    }
+
+    fn update_visible_pages(&mut self, width: u32, height: u32) -> Result<(), Box<dyn Error>> {
+        let current_valid = self.cached_page.as_ref().is_some_and(|page| {
+            page.matches_view(
+                self.page_index,
+                width,
+                height,
+                self.bold_text,
+                self.crop_enabled,
+            )
+        });
+        if !current_valid {
+            self.cached_page = None;
+            self.cached_page =
+                Some(self.render_page_bitmap(self.page_index, width, height, None)?);
+            self.book_pair_checked = None;
+            self.pending_damage = PendingDamage::Full;
+        }
+
+        let companion_index = self
+            .book_view
+            .then(|| book_companion_page_index(self.page_index, self.page_count))
+            .flatten();
+        let Some(companion_index) = companion_index else {
+            self.cached_companion = None;
+            self.book_pair_checked = None;
+            return Ok(());
+        };
+
+        let current = self
+            .cached_page
+            .as_ref()
+            .ok_or("current page cache is missing")?;
+        let companion_valid = self.cached_companion.as_ref().is_some_and(|page| {
+            page.matches_view(
+                companion_index,
+                width,
+                height,
+                self.bold_text,
+                self.crop_enabled,
+            ) && spread_bitmaps_fit(current, page, width, height)
+        });
+        let pair_key = (
+            self.page_index,
+            width,
+            height,
+            self.bold_text,
+            self.crop_enabled,
+        );
+        if companion_valid {
+            return Ok(());
+        }
+        let current_dimensions = (current.width, current.height);
+        if self.cached_companion.take().is_some() {
+            self.pending_damage = PendingDamage::Full;
+        }
+        if self.book_pair_checked == Some(pair_key) {
+            return Ok(());
+        }
+        self.book_pair_checked = Some(pair_key);
+        match self.render_book_companion(companion_index, width, height, current_dimensions) {
+            Ok(Some(companion)) => {
+                self.cached_companion = Some(companion);
+                self.pending_damage = PendingDamage::Full;
+            }
+            Ok(None) => {}
+            Err(_error) => app_log!(
+                "minipdf: could not render the adjacent page for Book View; showing one page: {_error}"
+            ),
+        }
+        Ok(())
+    }
+
+    fn render_book_companion(
+        &mut self,
+        page_index: usize,
+        width: u32,
+        height: u32,
+        (current_width, current_height): (u32, u32),
+    ) -> Result<Option<PageBitmap>, Box<dyn Error>> {
+        let page = self.document.load_page(page_index as i32)?;
+        let bounds = page.bounds()?;
+        let fit = PageFit::new(bounds, self.page_crop_bounds(page_index, &page, bounds));
+        let fits = |companion_width, companion_height| {
+            spread_dimensions_fit(
+                current_width,
+                current_height,
+                companion_width,
+                companion_height,
+                width,
+                height,
+            )
+        };
+        if !fit
+            .dimensions(width, height)
+            .is_some_and(|(w, h)| fits(w, h))
+        {
+            return Ok(None);
+        }
+        // Reuse the page loaded for the fit check. Font preparation is needed
+        // only after the dimensions predict a visible spread.
+        let companion = self.render_page_bitmap(page_index, width, height, Some((page, fit)))?;
+        Ok(fits(companion.width, companion.height).then_some(companion))
     }
 
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
@@ -486,110 +575,10 @@ impl App {
             return Ok(());
         }
 
-        // Render the current page at its normal single-page fit scale. Book view
-        // may add a companion, but it never reduces this page's scale to force a
-        // spread into a window that is too narrow.
-        let current_cache_valid = self.cached_page.as_ref().map_or(false, |cached| {
-            cached.page == self.page_index
-                && cached.viewport_width == size.width
-                && cached.viewport_height == size.height
-                && cached.bold_text == self.bold_text
-                && cached.crop_enabled == self.crop_enabled
-        });
-        if !current_cache_valid {
-            self.cached_page = Some(self.render_page_bitmap(
-                self.page_index,
-                size.width,
-                size.height,
-                None,
-            )?);
-            self.cached_companion = None;
-            self.book_pair_checked = None;
-            self.pending_damage = PendingDamage::Full;
-        }
-
-        if !outline_only && self.book_view {
-            let companion_index = book_companion_page_index(self.page_index, self.page_count);
-            if let Some(companion_index) = companion_index {
-                let companion_cache_valid = self.cached_companion.as_ref().map_or(false, |cached| {
-                    cached.page == companion_index
-                        && cached.viewport_width == size.width
-                        && cached.viewport_height == size.height
-                        && cached.bold_text == self.bold_text
-                        && cached.crop_enabled == self.crop_enabled
-                });
-                let pair_check_key = (
-                    self.page_index,
-                    size.width,
-                    size.height,
-                    self.bold_text,
-                    self.crop_enabled,
-                );
-                let pair_already_checked = self.book_pair_checked == Some(pair_check_key);
-
-                if !companion_cache_valid && !pair_already_checked {
-                    self.cached_companion = None;
-                    self.book_pair_checked = Some(pair_check_key);
-                    let (current_width, current_height) = {
-                        let current = self.cached_page.as_ref().ok_or("current page cache is missing")?;
-                        (current.width, current.height)
-                    };
-                    match self.effective_page_geometry(companion_index) {
-                        Ok((companion_bounds, crop_applied)) => {
-                            // Each page gets the same maximum size it would have
-                            // in single-page mode. Their scales may differ when
-                            // the effective (possibly cropped) aspect ratios differ.
-                            if let Some((companion_scale, companion_width, companion_height)) =
-                                fitted_page_bitmap_dimensions(
-                                    companion_bounds,
-                                    crop_applied,
-                                    size.width,
-                                    size.height,
-                                )
-                            {
-                                if spread_dimensions_fit(
-                                    current_width,
-                                    current_height,
-                                    companion_width,
-                                    companion_height,
-                                    size.width,
-                                    size.height,
-                                ) {
-                                    match self.render_page_bitmap(
-                                        companion_index,
-                                        size.width,
-                                        size.height,
-                                        Some(companion_scale),
-                                    ) {
-                                        Ok(companion) => {
-                                            let current = self.cached_page.as_ref()
-                                                .ok_or("current page cache is missing")?;
-                                            // Keep the post-raster check as a guard against
-                                            // any discrepancy between projected and actual
-                                            // pixmap dimensions after MuPDF rounding.
-                                            if spread_bitmaps_fit(current, &companion, size.width, size.height) {
-                                                self.cached_companion = Some(companion);
-                                                self.pending_damage = PendingDamage::Full;
-                                            }
-                                        }
-                                        Err(_error) => app_log!(
-                                            "minipdf: could not render the adjacent page for Book View; showing one page: {_error}"
-                                        ),
-                                    }
-                                }
-                            }
-                        }
-                        Err(_error) => app_log!(
-                            "minipdf: could not inspect the adjacent page for Book View; showing one page: {_error}"
-                        ),
-                    }
-                }
-            } else {
-                self.cached_companion = None;
-                self.book_pair_checked = None;
-            }
-        } else if !self.book_view {
-            self.cached_companion = None;
+        // The outline is opaque. Refit the PDF pages when the document is
+        // visible again, and keep an existing pixmap if its scale still fits.
+        if !outline_only {
+            self.update_visible_pages(size.width, size.height)?;
         }
 
         if !outline_only && self.cached_page.is_none() {
@@ -640,43 +629,53 @@ impl App {
         if effective == PendingDamage::Full {
             if outline_only {
                 buffer[..].fill(OUTLINE_BACKGROUND);
-            } else {
-                if let Some(cached) = cached {
-                    let offset = page_offset_for(
-                        cached, cached, companion, buffer_width, buffer_height,
+            } else if let Some(cached) = cached {
+                let offset =
+                    page_offset_for(cached, cached, companion, buffer_width, buffer_height);
+                let companion = companion.map(|page| {
+                    let offset =
+                        page_offset_for(page, cached, companion, buffer_width, buffer_height);
+                    (page, offset)
+                });
+                if let Some(companion) = companion {
+                    clear_spread_margins(
+                        &mut buffer,
+                        buffer_width,
+                        (cached, offset),
+                        companion,
+                        BACKGROUND,
                     );
-                    if companion.is_none() {
-                        clear_page_margins(
-                            &mut buffer, buffer_width, buffer_height, cached, offset, BACKGROUND,
-                        );
-                    } else {
-                        buffer[..].fill(BACKGROUND);
-                    }
-                    let (offset_x, offset_y) = offset;
-                    blit_page_at(
-                        &mut buffer[..], buffer_width, buffer_height, cached, offset_x, offset_y,
-                        self.invert_colors,
+                } else {
+                    clear_page_margins(
+                        &mut buffer,
+                        buffer_width,
+                        buffer_height,
+                        cached,
+                        offset,
+                        BACKGROUND,
                     );
-                    if let Some(search) = search {
-                        draw_search_highlights(
-                            &mut buffer[..], buffer_width, buffer_height,
-                            cached, search, offset_x, offset_y,
-                        );
-                    }
                 }
-                if let (Some(cached), Some(companion)) = (cached, companion) {
-                    let (offset_x, offset_y) = page_offset_for(
-                        companion, cached, Some(companion), buffer_width, buffer_height,
-                    );
+                for (page, (offset_x, offset_y)) in
+                    std::iter::once((cached, offset)).chain(companion)
+                {
                     blit_page_at(
-                        &mut buffer[..], buffer_width, buffer_height,
-                        companion, offset_x, offset_y,
+                        &mut buffer[..],
+                        buffer_width,
+                        buffer_height,
+                        page,
+                        offset_x,
+                        offset_y,
                         self.invert_colors,
                     );
                     if let Some(search) = search {
                         draw_search_highlights(
-                            &mut buffer[..], buffer_width, buffer_height,
-                            companion, search, offset_x, offset_y,
+                            &mut buffer[..],
+                            buffer_width,
+                            buffer_height,
+                            page,
+                            search,
+                            offset_x,
+                            offset_y,
                         );
                     }
                 }
@@ -821,8 +820,11 @@ impl App {
     }
 
     fn load_page_hints(&mut self, open_new_instance: bool) {
+        if self.page_links.is_empty() {
+            self.page_links.resize_with(self.page_count, || None);
+        }
         let mut page_indices = vec![self.page_index];
-        if let Some(companion) = self.cached_companion.as_ref() {
+        if let Some(companion) = self.visible_companion() {
             page_indices.push(companion.page);
         }
         page_indices.sort_unstable();
@@ -896,6 +898,30 @@ impl App {
             targets,
         });
         self.request_page_hint_redraw();
+    }
+
+    fn visible_companion(&self) -> Option<&PageBitmap> {
+        let size = self.window.as_ref()?.inner_size();
+        let current = self.cached_page.as_ref()?;
+        let companion = self.cached_companion.as_ref()?;
+        let companion_index = book_companion_page_index(self.page_index, self.page_count)?;
+        (self.surface_size == Some((size.width, size.height))
+            && current.matches_view(
+                self.page_index,
+                size.width,
+                size.height,
+                self.bold_text,
+                self.crop_enabled,
+            )
+            && companion.matches_view(
+                companion_index,
+                size.width,
+                size.height,
+                self.bold_text,
+                self.crop_enabled,
+            )
+            && spread_bitmaps_fit(current, companion, size.width, size.height))
+        .then_some(companion)
     }
 
     fn load_outline_hints(&mut self, state: OutlineState, open_new_instance: bool) {
@@ -1480,7 +1506,7 @@ impl App {
             KeyCode::Slash => self.begin_search_prompt(),
             KeyCode::KeyN => self.move_search(if self.shift_pressed { -1 } else { 1 }),
             KeyCode::KeyJ => {
-                let next = if self.book_view && self.cached_companion.is_some() {
+                let next = if self.book_view && self.visible_companion().is_some() {
                     next_spread_page(self.page_index, self.page_count)
                 } else {
                     (self.page_index + 1).min(self.page_count - 1)
@@ -1488,7 +1514,7 @@ impl App {
                 self.change_page(next);
             }
             KeyCode::KeyK => {
-                let previous = if self.book_view && self.cached_companion.is_some() {
+                let previous = if self.book_view && self.visible_companion().is_some() {
                     previous_spread_page(self.page_index)
                 } else {
                     self.page_index.saturating_sub(1)
@@ -1630,10 +1656,13 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                self.surface_size = None;
-                self.cached_page = None;
-                self.cached_companion = None;
-                self.book_pair_checked = None;
+                if self.bold_text {
+                    // Preparing one page can change font flags shared with an
+                    // already rendered spread partner. Refresh both on resize.
+                    self.cached_page = None;
+                    self.cached_companion = None;
+                    self.book_pair_checked = None;
+                }
                 let height = self.window_height();
                 match &mut self.mode {
                     UiMode::Outline(state) => ensure_outline_selection_visible(state, height),
@@ -1698,21 +1727,6 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.startup_warmup_queued {
-            self.startup_warmup_queued = false;
-            if !self.initialize_outline(event_loop) {
-                return;
-            }
-            self.text_renderer.get_or_insert_with(TextRenderer::new);
-        } else if (self.outline.is_none() || self.text_renderer.is_none())
-            && !self.damage_history.is_empty()
-        {
-            // Give the event loop one nonblocking dispatch after presenting the
-            // first frame, then warm up at its next idle opportunity.
-            self.startup_warmup_queued = true;
-            event_loop.set_control_flow(ControlFlow::Poll);
-            return;
-        }
         self.scan_search_chunk(event_loop);
     }
 }

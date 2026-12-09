@@ -1,8 +1,8 @@
 # minipdf
 
-A deliberately small, Wayland-only PDF viewer prototype for Hyprland.
+A minimal keyboard driven pdf viewer I use for my math degree.
 
-- MuPDF renders PDF pages in-process.
+## keybinds
 - `j` / `k`: next / previous page in the normal viewer. When a two-page spread is actually visible, they advance / retreat by one spread; if the window is too narrow and Book View falls back to one page, they retain normal one-page movement.
 - `w`: toggle adaptive Book View. Each page is independently fitted to the same maximum size it would have in single-page mode (using cropped bounds when `c` is enabled). A spread is shown only when both independently maximized pages fit side by side; neither page is reduced to force a spread. Otherwise the current page stays at its normal size. Page pairs remain 1–2, 3–4, and so on.
 - `gg` (two `g` presses within one second): jump to the first page; `G` (Shift+g): jump to the last page, like Vim.
@@ -29,7 +29,7 @@ A deliberately small, Wayland-only PDF viewer prototype for Hyprland.
 - Pure-black background; no intentional top/bottom page padding (a small horizontal gutter remains).
 - No menus, toolbar, status bar, GTK, egui, wgpu, or continuous redraw loop.
 - Each visible page retains MuPDF's RGB pixmap. When drawing the PDF view, minipdf packs the RGB rows directly into Softbuffer's `0x00RRGGBB` window buffer. In outline mode, moving the selection redraws only the previous and new rows. Structural outline changes redraw the outline body. Closing the outline reuses the rendered page.
-- The outline is an opaque full-window view (the PDF page is not visible underneath it) and is extracted once into a compact node arena with parent/child IDs. Its visible-row projection is rebuilt only on expand/collapse, without cloning titles or path vectors. Opening the outline selects the closest outline destination at or before the current page and expands its ancestors. Page link annotations are loaded lazily and cached per page.
+- The outline is an opaque full-window view (the PDF page is not visible underneath it). On first use, it is extracted into a compact node arena with parent/child IDs. Its visible-row projection is rebuilt only on expand/collapse, without cloning titles or path vectors. Opening the outline selects the closest outline destination at or before the current page and expands its ancestors. Page link annotations are loaded lazily and cached per page.
 - `F` starts another instance of the current executable with the same PDF path and current `i`, `b`, `c`, and Book View settings. It passes the destination page using the one-based `--page N` argument; in page-link hint mode, `Space` starts a sibling instance on the current page.
 
 ## Build on Arch Linux
@@ -72,7 +72,7 @@ The dependency features are intentionally restricted:
 - `softbuffer` exposes a CPU-writable `u32` presentation buffer. On Wayland, presentation can use shared-memory buffers without a client-side image copy. Outline updates and page-link hints use buffer age to reconstruct stale buffers and submit changed regions. Page changes and link hints shown while a search is active use full-frame updates. No GPU rendering stack is used by this prototype.
 - `fontdue` rasterizes and caches antialiased UI glyphs from an installed monospace TrueType font. `ttf-dejavu` provides the default Arch font path; `MINIPDF_FONT=/path/to/font.ttf` can select a different font. If no supported system font is found, the UI uses larger double-size `font8x8` fallback glyphs. UI fonts do not participate in PDF page rendering.
 
-This is a starting point, not yet a full Zathura replacement. In particular, PDFs that rely on unusual external fonts may benefit from enabling MuPDF's `system-fonts` feature later. MuPDF and the `mupdf` Rust wrapper are AGPL-3.0; check the licensing implications before distributing a binary or incorporating it into another project.
+ In particular, PDFs that rely on unusual external fonts may benefit from enabling MuPDF's `system-fonts` feature later.
 
 ## Current limitations
 
@@ -82,7 +82,7 @@ This is a starting point, not yet a full Zathura replacement. In particular, PDF
 - Auto-trimming renders a grayscale preview with a maximum side of 320 pixels when a page is first encountered with `c` enabled. It detects darker-than-background pixels, calculates a content rectangle, adds 8 PDF points of safety padding, and caches four coordinates per page. This is optimized for ordinary white-page digital textbooks; headers, footers, page numbers, and diagrams count as content and are retained. The source PDF is never modified.
 - Text thickening uses MuPDF's native `fake_bold` font flag. On FreeType-backed fonts, MuPDF emboldens glyph outlines during glyph rasterization using FreeType's outline-emboldening operation. This includes ordinary text and mathematical glyphs represented by those fonts. Type 3 fonts and text converted into vector paths do not necessarily use this mechanism.
 - To avoid a Rust callback for every page drawing operation, `b` first asks MuPDF's native structured-text extractor to enumerate fonts used on the page. It marks those font objects, then renders via the normal `Page::to_pixmap()` path. The text-discovery pass is performed once per page during each activation of bold mode; revisiting a page does not repeat it. This trades one native text-extraction pass per newly visited page for a direct, callback-free rasterization path.
-- The Rust `mupdf` 0.8.0 wrapper keeps its raw `Font` and `Context` pointers private. `src/synthetic_bold.rs` contains a small, isolated, version-pinned pointer bridge to the matching `mupdf-sys` API, guarded by size/alignment assertions. Keep `mupdf` and `mupdf-sys` pinned to exactly 0.8.0 unless this bridge is replaced with public raw-pointer accessors.
+- The Rust `mupdf` 0.8.0 wrapper keeps its raw `TextChar` and `Context` pointers private. `src/synthetic_bold.rs` contains a small, isolated, version-pinned pointer bridge to the matching `mupdf-sys` API, guarded by size/alignment assertions. Keep `mupdf` and `mupdf-sys` pinned to exactly 0.8.0 unless this bridge is replaced with public raw-pointer accessors.
 - MuPDF's glyph cache is purged when `b` is toggled so cached glyph bitmaps reflect the new `fake_bold` flag. Original per-font flags are restored when `b` is turned off. Font handles are retained while their flags are modified.
 - In debug builds, set `MINIPDF_TIMING=1` when launching to print page-render timings to stderr, making it easier to compare `b` on and off. Release builds compile out diagnostic logging and the timing-measurement code itself.
 - Crop detection is intentionally simple: full-page backgrounds, large shaded panels, or decorative page borders may be treated as content and reduce how much is trimmed. This is preferable to accidentally cutting textbook material.
@@ -91,6 +91,3 @@ This is a starting point, not yet a full Zathura replacement. In particular, PDF
 - Following an internal link or outline entry navigates to its destination page. MuPDF destination coordinates and zoom parameters are retained in the resolved destination data but are not applied yet because the viewer currently fits the whole page and has no scrolling or zoom controls.
 - The outline view has keyboard navigation and vertical selection scrolling, but no mouse interaction or scrollbar thumb.
 - UI text uses the chosen system monospace font; when the 8x8 fallback is active, non-ASCII characters are shown as `?`. PDF page text is unaffected.
-- No zoom, free scrolling, text selection, or page counter yet.
-
-- The outline uses a pure black background with white text and metadata; the selected row uses a subtle dark-gray highlight to retain legibility without reducing text contrast.

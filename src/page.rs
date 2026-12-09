@@ -22,8 +22,6 @@ const CROP_PADDING_POINTS: f32 = 8.0;
 
 pub(super) struct PageBitmap {
     pub(super) page: usize,
-    pub(super) viewport_width: u32,
-    pub(super) viewport_height: u32,
     pub(super) width: u32,
     pub(super) height: u32,
     // Keep MuPDF's pixel buffer and pack it directly into the window buffer.
@@ -36,11 +34,85 @@ pub(super) struct PageBitmap {
     // let link hints be painted after the page bitmap has been copied, without
     // rerendering or modifying the cached PDF pixels.
     pub(super) scale: f32,
-    // Retained separately for cache-reuse validation. Book View now renders
-    // every page at this independently fitted scale, never at its partner's scale.
-    pub(super) single_page_scale: f32,
+    fit: PageFit,
     pub(super) page_to_bitmap_x: f32,
     pub(super) page_to_bitmap_y: f32,
+}
+
+impl PageBitmap {
+    pub(super) fn matches_view(
+        &self,
+        page: usize,
+        width: u32,
+        height: u32,
+        bold: bool,
+        crop: bool,
+    ) -> bool {
+        self.page == page
+            && self.bold_text == bold
+            && self.crop_enabled == crop
+            // A resize may change only the margins around this pixmap.
+            && self.fit.scale(width, height) == Some(self.scale)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PageFit {
+    bounds: Rect,
+    cropped: bool,
+}
+
+impl PageFit {
+    pub(super) fn new(page: Rect, crop: Option<Rect>) -> Self {
+        if let Some(bounds) = crop.filter(|crop| {
+            (crop.x0 - page.x0).abs() > 0.01
+                || (crop.y0 - page.y0).abs() > 0.01
+                || (crop.x1 - page.x1).abs() > 0.01
+                || (crop.y1 - page.y1).abs() > 0.01
+        }) {
+            Self {
+                bounds,
+                cropped: true,
+            }
+        } else {
+            Self {
+                bounds: page,
+                cropped: false,
+            }
+        }
+    }
+
+    fn scale(self, viewport_width: u32, viewport_height: u32) -> Option<f32> {
+        let width = self.bounds.width();
+        let height = self.bounds.height();
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let available_width = viewport_width.saturating_sub(PAGE_MARGIN_X_PX * 2).max(1) as f32;
+        let available_height = viewport_height.saturating_sub(PAGE_MARGIN_Y_PX * 2).max(1) as f32;
+        let scale = (available_width / width).min(available_height / height);
+        (scale.is_finite() && scale > 0.0).then_some(scale)
+    }
+
+    fn transform(self, scale: f32) -> Matrix {
+        let mut ctm = Matrix::new_scale(scale, scale);
+        if self.cropped {
+            ctm.pre_translate(-self.bounds.x0, -self.bounds.y0);
+        }
+        ctm
+    }
+
+    pub(super) fn dimensions(
+        self,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> Option<(u32, u32)> {
+        let scale = self.scale(viewport_width, viewport_height)?;
+        let bounds = self.bounds.transform(&self.transform(scale)).round();
+        let width = u32::try_from(bounds.x1.checked_sub(bounds.x0)?).ok()?;
+        let height = u32::try_from(bounds.y1.checked_sub(bounds.y0)?).ok()?;
+        (width > 0 && height > 0).then_some((width, height))
+    }
 }
 
 /// Estimate the printed-content rectangle from a tiny grayscale page render.
@@ -84,25 +156,24 @@ pub(super) fn detect_content_bounds(page: &Page, page_bounds: Rect) -> Result<Re
 
     // Count ink by row and column. Requiring at least two samples suppresses
     // isolated antialiasing noise without dropping ordinary text or equations.
-    let mut row_ink = vec![0_u16; height];
-    let mut column_ink = vec![0_u16; width];
-    for y in 0..height {
-        let row_start = y * stride;
-        for x in 0..width {
-            if samples[row_start + x] < ink_threshold {
-                row_ink[y] = row_ink[y].saturating_add(1);
-                column_ink[x] = column_ink[x].saturating_add(1);
-            }
+    let mut min_row = None;
+    let mut max_row = 0;
+    let mut column_ink = vec![0_u32; width];
+    for (y, row) in samples.chunks_exact(stride).take(height).enumerate() {
+        let mut row_ink = 0_u32;
+        for (&sample, column) in row[..width].iter().zip(&mut column_ink) {
+            let ink = u32::from(sample < ink_threshold);
+            row_ink += ink;
+            *column += ink;
+        }
+        if row_ink >= 2 {
+            min_row.get_or_insert(y);
+            max_row = y;
         }
     }
 
-    let min_row = match row_ink.iter().position(|&count| count >= 2) {
-        Some(value) => value,
-        None => return Ok(page_bounds),
-    };
-    let max_row = match row_ink.iter().rposition(|&count| count >= 2) {
-        Some(value) => value,
-        None => return Ok(page_bounds),
+    let Some(min_row) = min_row else {
+        return Ok(page_bounds);
     };
     let min_column = match column_ink.iter().position(|&count| count >= 2) {
         Some(value) => value,
@@ -140,77 +211,29 @@ pub(super) fn detect_content_bounds(page: &Page, page_bounds: Rect) -> Result<Re
 
 pub(super) fn render_page(
     page: &Page,
-    page_bounds: Rect,
+    fit: PageFit,
     page_index: usize,
     viewport_width: u32,
     viewport_height: u32,
-    crop_bounds: Option<Rect>,
     crop_enabled: bool,
     bold_text: bool,
-    scale_override: Option<f32>,
 ) -> Result<PageBitmap, Box<dyn Error>> {
-    let crop_applied = crop_bounds.map_or(false, |crop| {
-        (crop.x0 - page_bounds.x0).abs() > 0.01
-            || (crop.y0 - page_bounds.y0).abs() > 0.01
-            || (crop.x1 - page_bounds.x1).abs() > 0.01
-            || (crop.y1 - page_bounds.y1).abs() > 0.01
-    });
-    let render_bounds = if crop_applied {
-        crop_bounds.unwrap_or(page_bounds)
-    } else {
-        page_bounds
-    };
-    let page_width = render_bounds.width();
-    let page_height = render_bounds.height();
-
-    if !page_width.is_finite()
-        || !page_height.is_finite()
-        || page_width <= 0.0
-        || page_height <= 0.0
-    {
-        return Err("PDF page has invalid dimensions".into());
-    }
-
-    let available_width = viewport_width
-        .saturating_sub(PAGE_MARGIN_X_PX * 2)
-        .max(1) as f32;
-    let available_height = viewport_height
-        .saturating_sub(PAGE_MARGIN_Y_PX * 2)
-        .max(1) as f32;
-    let fitted_scale = (available_width / page_width).min(available_height / page_height);
-    let scale = scale_override.unwrap_or(fitted_scale);
-    if !scale.is_finite() || scale <= 0.0 {
-        return Err("invalid page render scale".into());
-    }
-
-    let mut ctm = Matrix::new_scale(scale, scale);
-    if crop_applied {
-        let crop = render_bounds;
-        // Shift the selected page-space rectangle to the pixmap origin. The
-        // pixmap is allocated at the cropped dimensions, so discarded margins
-        // are never rasterized at full output resolution.
-        ctm.pre_translate(-crop.x0, -crop.y0);
-    }
-
+    let scale = fit
+        .scale(viewport_width, viewport_height)
+        .ok_or("invalid page render scale")?;
+    let ctm = fit.transform(scale);
     let colorspace = Colorspace::device_rgb();
-    let device_bounds = render_bounds.transform(&ctm).round();
+    let device_bounds = fit.bounds.transform(&ctm).round();
     // When cropped, ctm.pre_translate shifts the crop rectangle to the pixmap
     // origin. Otherwise MuPDF uses the transformed page bounds as the pixmap
     // origin. Keep the final page-to-pixmap offset for post-render link hints.
-    let page_to_bitmap_x = (if crop_applied {
-        -render_bounds.x0 * scale
-    } else {
-        0.0
-    }) - device_bounds.x0 as f32;
-    let page_to_bitmap_y = (if crop_applied {
-        -render_bounds.y0 * scale
-    } else {
-        0.0
-    }) - device_bounds.y0 as f32;
+    let page_to_bitmap_x = ctm.e - device_bounds.x0 as f32;
+    let page_to_bitmap_y = ctm.f - device_bounds.y0 as f32;
 
     // Synthetic bold no longer needs a custom rendering device. Once the
     // page's fonts are marked, use MuPDF's ordinary native page-to-pixmap path.
-    let pixmap = if crop_applied {
+    let pixmap = if fit.cropped {
+        // Allocate only the cropped area and let the draw device clip to it.
         let mut pixmap = Pixmap::new_with_rect(&colorspace, device_bounds, false)?;
         pixmap.samples_mut().fill(255);
         let device = Device::from_pixmap(&pixmap)?;
@@ -246,8 +269,6 @@ pub(super) fn render_page(
 
     Ok(PageBitmap {
         page: page_index,
-        viewport_width,
-        viewport_height,
         width,
         height,
         pixmap,
@@ -256,7 +277,7 @@ pub(super) fn render_page(
         bold_text,
         crop_enabled,
         scale,
-        single_page_scale: fitted_scale,
+        fit,
         page_to_bitmap_x,
         page_to_bitmap_y,
     })
@@ -272,46 +293,6 @@ pub(super) fn book_companion_page_index(page_index: usize, page_count: usize) ->
     } else {
         Some(page_index - 1)
     }
-}
-
-pub(super) fn fitted_page_bitmap_dimensions(
-    render_bounds: Rect,
-    crop_applied: bool,
-    viewport_width: u32,
-    viewport_height: u32,
-) -> Option<(f32, u32, u32)> {
-    let page_width = render_bounds.width();
-    let page_height = render_bounds.height();
-    if !page_width.is_finite()
-        || !page_height.is_finite()
-        || page_width <= 0.0
-        || page_height <= 0.0
-    {
-        return None;
-    }
-
-    // Keep this calculation identical to render_page(): each page is fitted
-    // independently into the ordinary single-page viewport, including the
-    // same margins and the same crop-origin translation.
-    let available_width = viewport_width
-        .saturating_sub(PAGE_MARGIN_X_PX * 2)
-        .max(1) as f32;
-    let available_height = viewport_height
-        .saturating_sub(PAGE_MARGIN_Y_PX * 2)
-        .max(1) as f32;
-    let scale = (available_width / page_width).min(available_height / page_height);
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-
-    let mut ctm = Matrix::new_scale(scale, scale);
-    if crop_applied {
-        ctm.pre_translate(-render_bounds.x0, -render_bounds.y0);
-    }
-    let device_bounds = render_bounds.transform(&ctm).round();
-    let width = u32::try_from(device_bounds.x1.checked_sub(device_bounds.x0)?).ok()?;
-    let height = u32::try_from(device_bounds.y1.checked_sub(device_bounds.y0)?).ok()?;
-    (width > 0 && height > 0).then_some((scale, width, height))
 }
 
 pub(super) fn spread_dimensions_fit(
@@ -422,11 +403,7 @@ pub(super) fn blit_page_at(
     for (row, source) in destination.chunks_exact_mut(buffer_width).zip(source_rows) {
         let target = &mut row[offset_x..offset_x + copy_width];
         let source = &source[..copy_bytes];
-        if cached.components == 3 {
-            pack_rgb_row(target, source.chunks_exact(3), invert_mask);
-        } else {
-            pack_rgb_row(target, source.chunks_exact(cached.components), invert_mask);
-        }
+        pack_rgb_row(target, source, cached.components, invert_mask);
     }
 }
 
@@ -455,6 +432,42 @@ pub(super) fn clear_page_margins(
     }
 }
 
+pub(super) fn clear_spread_margins(
+    pixels: &mut [u32],
+    buffer_width: usize,
+    current: (&PageBitmap, (usize, usize)),
+    companion: (&PageBitmap, (usize, usize)),
+    background: u32,
+) {
+    let (left, right) = if current.0.page <= companion.0.page {
+        (current, companion)
+    } else {
+        (companion, current)
+    };
+    let ((left_page, (left_x, left_y)), (right_page, (right_x, right_y))) = (left, right);
+    let left_end = left_x + left_page.width as usize;
+    let right_end = right_x + right_page.width as usize;
+    debug_assert!(left_end <= right_x && right_end <= buffer_width);
+    let left_rows = left_y..left_y + left_page.height as usize;
+    let right_rows = right_y..right_y + right_page.height as usize;
+
+    for (y, row) in pixels.chunks_exact_mut(buffer_width).enumerate() {
+        let (left_start, left_end) = if left_rows.contains(&y) {
+            (left_x, left_end)
+        } else {
+            (right_x, right_x)
+        };
+        let right_end = if right_rows.contains(&y) {
+            right_end
+        } else {
+            right_x
+        };
+        row[..left_start].fill(background);
+        row[left_end..right_x].fill(background);
+        row[right_end..].fill(background);
+    }
+}
+
 pub(super) fn restore_page_rect(
     pixels: &mut [u32],
     buffer_width: usize,
@@ -479,16 +492,75 @@ pub(super) fn restore_page_rect(
         let source_row = (row - page_y) * page.stride;
         let source = &samples[source_row + source_start..source_row + source_end];
         let target = &mut pixels[row * buffer_width + x..row * buffer_width + right];
-        pack_rgb_row(target, source.chunks_exact(page.components), invert_mask);
+        pack_rgb_row(target, source, page.components, invert_mask);
     }
 }
 
 #[inline]
-fn pack_rgb_row(target: &mut [u32], source: std::slice::ChunksExact<'_, u8>, invert_mask: u32) {
+fn pack_rgb_row(target: &mut [u32], source: &[u8], components: usize, invert_mask: u32) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if components == 3 && target.len() >= 16 && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: SSSE3 is available. The vector loop works on complete
+        // chunks of both slices and the scalar loop handles the remainder.
+        unsafe { pack_rgb_row_ssse3(target, source, invert_mask) };
+        return;
+    }
+    if components == 3 {
+        pack_rgb_row_scalar(target, source.chunks_exact(3), invert_mask);
+    } else {
+        pack_rgb_row_scalar(target, source.chunks_exact(components), invert_mask);
+    }
+}
+
+#[inline]
+fn pack_rgb_row_scalar(
+    target: &mut [u32],
+    source: std::slice::ChunksExact<'_, u8>,
+    invert_mask: u32,
+) {
     for (pixel, rgb) in target.iter_mut().zip(source) {
         let packed = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
         *pixel = packed ^ invert_mask;
     }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn pack_rgb_row_ssse3(target: &mut [u32], source: &[u8], invert_mask: u32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let shuffle = _mm_setr_epi8(2, 1, 0, -1, 5, 4, 3, -1, 8, 7, 6, -1, 11, 10, 9, -1);
+    let invert = _mm_set1_epi32(invert_mask as i32);
+    let blocks = (target.len() / 16).min(source.len() / 48);
+    for (pixels, rgb) in target.chunks_exact_mut(16).zip(source.chunks_exact(48)) {
+        // Read exactly 48 input bytes. Align windows at bytes 0, 12, 24
+        // and 36, then shuffle each group of four RGB triples into BGR0.
+        let input = rgb.as_ptr();
+        let output = pixels.as_mut_ptr().cast::<__m128i>();
+        unsafe {
+            let first = _mm_loadu_si128(input.cast());
+            let middle = _mm_loadu_si128(input.add(16).cast());
+            let last = _mm_loadu_si128(input.add(32).cast());
+            let groups = [
+                first,
+                _mm_alignr_epi8::<12>(middle, first),
+                _mm_alignr_epi8::<8>(last, middle),
+                _mm_srli_si128::<4>(last),
+            ];
+            for (index, group) in groups.into_iter().enumerate() {
+                let packed = _mm_shuffle_epi8(group, shuffle);
+                _mm_storeu_si128(output.add(index), _mm_xor_si128(packed, invert));
+            }
+        }
+    }
+    pack_rgb_row_scalar(
+        &mut target[blocks * 16..],
+        source[blocks * 48..].chunks_exact(3),
+        invert_mask,
+    );
 }
 
 #[cfg(test)]
@@ -499,7 +571,7 @@ mod tests {
     fn rgb_packing_writes_only_the_destination_pixels() {
         let samples = [0x12, 0x34, 0x56, 0xFF, 0xFF, 0xFF];
         let mut pixels = [0];
-        pack_rgb_row(&mut pixels, samples.chunks_exact(3), 0);
+        pack_rgb_row(&mut pixels, &samples, 3, 0);
         assert_eq!(pixels, [0x0012_3456]);
     }
 
@@ -507,8 +579,23 @@ mod tests {
     fn rgb_packing_ignores_extra_components() {
         let samples = [0x12, 0x34, 0x56, 0xFF, 0x78, 0x9A, 0xBC, 0xFF];
         let mut pixels = [0; 2];
-        pack_rgb_row(&mut pixels, samples.chunks_exact(4), 0);
+        pack_rgb_row(&mut pixels, &samples, 4, 0);
         assert_eq!(pixels, [0x0012_3456, 0x0078_9ABC]);
+    }
+
+    #[test]
+    fn rgb_packing_matches_scalar_for_unaligned_rows_and_vector_tails() {
+        let samples: Vec<u8> = (0..160).map(|i| (i * 43) as u8).collect();
+        for width in 0..=50 {
+            let row = &samples[1..1 + width * 3];
+            for mask in [0, RGB_INVERT_MASK] {
+                let mut expected = vec![u32::MAX; width + 2];
+                pack_rgb_row_scalar(&mut expected[1..=width], row.chunks_exact(3), mask);
+                let mut actual = vec![u32::MAX; width + 2];
+                pack_rgb_row(&mut actual[1..=width], row, 3, mask);
+                assert_eq!(actual, expected, "width {width}, mask {mask:#x}");
+            }
+        }
     }
 
     #[test]
@@ -548,12 +635,17 @@ mod tests {
         let current_bounds = Rect::new(0.0, 0.0, 600.0, 800.0);
         let companion_bounds = Rect::new(0.0, 0.0, 500.0, 1200.0);
 
-        let (_, current_width, current_height) = fitted_page_bitmap_dimensions(
-            current_bounds, false, viewport_width, viewport_height,
-        ).expect("current page should have valid fitted dimensions");
-        let (companion_scale, companion_width, companion_height) = fitted_page_bitmap_dimensions(
-            companion_bounds, true, viewport_width, viewport_height,
-        ).expect("cropped companion should have valid fitted dimensions");
+        let current_fit = PageFit::new(current_bounds, None);
+        let companion_fit = PageFit::new(current_bounds, Some(companion_bounds));
+        let (current_width, current_height) = current_fit
+            .dimensions(viewport_width, viewport_height)
+            .expect("current page should have valid fitted dimensions");
+        let (companion_width, companion_height) = companion_fit
+            .dimensions(viewport_width, viewport_height)
+            .expect("cropped companion should have valid fitted dimensions");
+        let companion_scale = companion_fit
+            .scale(viewport_width, viewport_height)
+            .unwrap();
 
         // The tall companion is independently scaled down to the viewport
         // height. At the current page's larger scale it would be too tall.
@@ -590,8 +682,6 @@ mod tests {
         pixmap.samples_mut().copy_from_slice(samples);
         PageBitmap {
             page,
-            viewport_width: width,
-            viewport_height: height,
             width,
             height,
             stride: usize::try_from(pixmap.stride()).unwrap(),
@@ -600,10 +690,26 @@ mod tests {
             bold_text: false,
             crop_enabled: false,
             scale: 1.0,
-            single_page_scale: 1.0,
+            fit: PageFit::new(Rect::new(0.0, 0.0, width as f32, height as f32), None),
             page_to_bitmap_x: 0.0,
             page_to_bitmap_y: 0.0,
         }
+    }
+
+    #[test]
+    fn page_pixmap_reuse_requires_the_same_render_scale_and_options() {
+        let mut page = test_page_bitmap(2, 2, 2, &[0; 12]);
+        page.fit = PageFit::new(
+            Rect::new(0.0, 0.0, 2.0, 3.0),
+            Some(Rect::new(0.0, 1.0, 2.0, 3.0)),
+        );
+        page.crop_enabled = true;
+        assert!(page.matches_view(2, 60, 2, false, true));
+        assert!(!page.matches_view(2, 60, 3, false, true));
+        assert!(!page.matches_view(2, 57, 2, false, true));
+        assert!(!page.matches_view(2, 60, 2, true, true));
+        assert!(!page.matches_view(2, 60, 2, false, false));
+        assert!(!page.matches_view(3, 60, 2, false, true));
     }
 
     #[test]
@@ -663,5 +769,17 @@ mod tests {
             assert_eq!(buffer[30], 0x0078_9ABC ^ mask);
             assert_eq!(buffer[2..30], [0; 28]);
         }
+    }
+
+    #[test]
+    fn clearing_spread_margins_preserves_both_pages_at_different_heights() {
+        let left = test_page_bitmap(0, 2, 1, &[0; 6]);
+        let right = test_page_bitmap(1, 1, 3, &[0; 9]);
+        let mut buffer = [1; 28];
+        clear_spread_margins(&mut buffer, 7, (&right, (5, 0)), (&left, (1, 1)), 0);
+        assert_eq!(
+            buffer,
+            [0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,]
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{collections::HashMap, fs, path::Path};
 
 use font8x8::{BASIC_FONTS, UnicodeFonts};
 use fontdue::{Font as RasterFont, FontSettings};
@@ -37,18 +37,25 @@ impl TextRenderer {
             "/usr/share/fonts/opentype/nerd-fonts/JetBrainsMonoNerdFont-Regular.ttf",
         ];
 
-        let mut candidates = Vec::with_capacity(FONT_CANDIDATES.len() + 1);
-        if let Some(path) = std::env::var_os("MINIPDF_FONT") {
-            candidates.push(PathBuf::from(path));
-        }
-        candidates.extend(FONT_CANDIDATES.iter().map(|path| PathBuf::from(*path)));
+        let configured_font = std::env::var_os("MINIPDF_FONT");
+        let candidates = configured_font
+            .as_deref()
+            .map(Path::new)
+            .into_iter()
+            .chain(FONT_CANDIDATES.iter().map(Path::new));
+        // The UI looks up individual Unicode characters in the font's cmap.
+        // GSUB-only glyphs are unreachable through that lookup.
+        let settings = FontSettings {
+            load_substitutions: false,
+            ..FontSettings::default()
+        };
 
         let mut loaded_font = None;
         for path in candidates {
-            let Ok(bytes) = fs::read(&path) else {
+            let Ok(bytes) = fs::read(path) else {
                 continue;
             };
-            match RasterFont::from_bytes(bytes, FontSettings::default()) {
+            match RasterFont::from_bytes(bytes, settings) {
                 Ok(font) => {
                     loaded_font = Some(font);
                     break;
@@ -66,10 +73,8 @@ impl TextRenderer {
             let font_size = 13.0;
             let line = font.horizontal_line_metrics(font_size);
             let ascent = line.map(|metrics| metrics.ascent).unwrap_or(11.0);
-            let line_height = line
-                .map(|metrics| metrics.new_line_size)
-                .unwrap_or(15.0);
-            let advance = font.rasterize('M', font_size).0.advance_width.max(1.0);
+            let line_height = line.map(|metrics| metrics.new_line_size).unwrap_or(15.0);
+            let advance = font.metrics('M', font_size).advance_width.max(1.0);
             Self {
                 font: Some(font),
                 glyphs: HashMap::new(),

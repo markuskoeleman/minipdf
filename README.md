@@ -50,7 +50,6 @@ A minimal keyboard driven pdf viewer I use for my math degree.
 | Search implementation | Uses MuPDF's native page text search in short event-loop slices to keep input responsive. |
 | Single-character hints | Uses the key order `jfdksla;ghrueiwovmcnxtyqpzb` for both page links and outline entries. |
 | Two-character hints | Favors easy-to-reach keys, hand alternation, and home-row rolls. |
-| Hint capacity | Up to 729 targets per session. |
 | Hint editing | `Backspace` removes the last typed hint character. |
 | Hint cancellation | `Esc` cancels hints and returns to the originating view. |
 | Outline hint placement | Labels occupy a fixed gutter immediately before titles, preventing title movement. |
@@ -69,7 +68,6 @@ A minimal keyboard driven pdf viewer I use for my math degree.
 | Spread eligibility | Displays a spread only when both independently maximized pages plus the gutter fit side by side. |
 | Spread scaling | Pages may have different scales. Neither page is reduced to force a spread. |
 | Companion measurement | Measures the companion page before rasterization and renders it only if the spread fits. |
-| Background | Pure black. |
 | Padding | No intentional top/bottom page padding; a small horizontal gutter remains. |
 | Minimal interface | No menus, toolbar, or status bar. |
 | Dependencies | No GTK, egui, or wgpu. |
@@ -111,13 +109,7 @@ The release build is silent: application diagnostics are compiled out, panic out
 The viewer also accepts startup options (used internally for new-instance navigation):
 
 ```sh
-./target/release/minipdf ~/Documents/example.pdf --page 12 --invert --bold --crop --book-view
-```
-
-Or:
-
-```sh
-cargo run --release -- ~/Documents/example.pdf
+minipdf ~/Documents/example.pdf --page 12 --invert --bold --crop --book-view
 ```
 
 ## Notes

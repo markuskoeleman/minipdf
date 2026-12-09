@@ -1,4 +1,7 @@
+use std::num::NonZeroU32;
+
 use mupdf::{link::LinkDestination, Rect};
+use softbuffer::Rect as BufferRect;
 use winit::keyboard::KeyCode;
 
 use super::{
@@ -273,7 +276,9 @@ pub(super) fn draw_page_hint_overlay(
     targets: &[HintTarget],
     typed_prefix: &str,
     renderer: &mut TextRenderer,
+    footprints: &mut Vec<BufferRect>,
 ) {
+    let mut tile = Vec::new();
     for target in targets {
         if let HintAnchor::PageRect { page_index, bounds } = target.anchor {
             let cached = if current.page == page_index {
@@ -313,16 +318,49 @@ pub(super) fn draw_page_hint_overlay(
             if y + label_height > buffer_height as i32 {
                 y = buffer_height as i32 - label_height - 2;
             }
+            let left = x.max(0) as usize;
+            let top = y.max(0) as usize;
+            let right = (x + label_width).clamp(0, buffer_width as i32) as usize;
+            let bottom = (y + label_height).clamp(0, buffer_height as i32) as usize;
+            if left >= right || top >= bottom {
+                continue;
+            }
+
+            // Draw into an opaque tile so even a custom font's glyph overhangs
+            // stay inside the rectangle we will submit and later restore.
+            let width = label_width as usize;
+            let height = label_height as usize;
+            tile.resize(width * height, 0);
             draw_hint_tag(
-                pixels,
-                buffer_width,
-                buffer_height,
-                x,
-                y,
+                &mut tile,
+                width,
+                height,
+                0,
+                0,
                 target.label,
                 typed_prefix,
                 renderer,
             );
+            let source_x = (left as i32 - x) as usize;
+            for row in top..bottom {
+                let source_y = (row as i32 - y) as usize;
+                let source_start = source_y * width + source_x;
+                let destination_start = row * buffer_width + left;
+                pixels[destination_start..destination_start + right - left]
+                    .copy_from_slice(&tile[source_start..source_start + right - left]);
+            }
+
+            let rect = BufferRect {
+                x: left as u32,
+                y: top as u32,
+                width: NonZeroU32::new((right - left) as u32).unwrap(),
+                height: NonZeroU32::new((bottom - top) as u32).unwrap(),
+            };
+            if !footprints.iter().any(|old| {
+                (old.x, old.y, old.width, old.height) == (rect.x, rect.y, rect.width, rect.height)
+            }) {
+                footprints.push(rect);
+            }
         }
     }
 }

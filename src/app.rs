@@ -400,7 +400,7 @@ impl App {
 
         #[cfg(debug_assertions)]
         let raster_started = self.timing_enabled.then(Instant::now);
-        let mut rendered = render_page(
+        let rendered = render_page(
             &page,
             page_bounds,
             page_index,
@@ -411,15 +411,13 @@ impl App {
             self.bold_text,
             scale_override,
         )?;
-        rendered.set_inverted(self.invert_colors);
-
         #[cfg(debug_assertions)]
         if let Some(started) = render_started {
             let raster_ms = raster_started
                 .map(|raster| raster.elapsed().as_secs_f64() * 1000.0)
                 .unwrap_or(0.0);
             app_log!(
-                "minipdf: page {} (bold={}, crop={}, scale_override={}) font_scan={:.1}ms crop_analysis={:.1}ms raster+convert={:.1}ms total={:.1}ms",
+                "minipdf: page {} (bold={}, crop={}, scale_override={}) font_scan={:.1}ms crop_analysis={:.1}ms raster={:.1}ms total={:.1}ms",
                 page_index + 1,
                 self.bold_text,
                 self.crop_enabled,
@@ -624,6 +622,7 @@ impl App {
                     );
                     blit_page_at(
                         &mut buffer[..], buffer_width, buffer_height, cached, offset_x, offset_y,
+                        self.invert_colors,
                     );
                     if let Some(search) = search {
                         draw_search_highlights(
@@ -639,6 +638,7 @@ impl App {
                     blit_page_at(
                         &mut buffer[..], buffer_width, buffer_height,
                         companion, offset_x, offset_y,
+                        self.invert_colors,
                     );
                     if let Some(search) = search {
                         draw_search_highlights(
@@ -729,6 +729,7 @@ impl App {
                         blit_page_at(
                             &mut buffer[..], buffer_width, buffer_height,
                             cached, offset_x, offset_y,
+                            self.invert_colors,
                         );
                         if let Some(companion) = companion {
                             let (other_x, other_y) = page_offset_for(
@@ -737,6 +738,7 @@ impl App {
                             blit_page_at(
                                 &mut buffer[..], buffer_width, buffer_height,
                                 companion, other_x, other_y,
+                                self.invert_colors,
                             );
                         }
                     }
@@ -1513,12 +1515,6 @@ impl App {
             }
             KeyCode::KeyI => {
                 self.invert_colors = !self.invert_colors;
-                if let Some(cached) = self.cached_page.as_mut() {
-                    cached.set_inverted(self.invert_colors);
-                }
-                if let Some(cached) = self.cached_companion.as_mut() {
-                    cached.set_inverted(self.invert_colors);
-                }
                 self.request_redraw();
             }
             KeyCode::KeyB => {

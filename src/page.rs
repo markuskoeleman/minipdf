@@ -1,6 +1,7 @@
 use std::error::Error;
 
 use mupdf::{Colorspace, Device, Matrix, Page, Pixmap, Rect};
+use softbuffer::Rect as BufferRect;
 
 // Keep a small horizontal gutter, but let the rendered page use the full
 // available height. The background stays black in both normal and inverted
@@ -25,11 +26,10 @@ pub(super) struct PageBitmap {
     pub(super) viewport_height: u32,
     pub(super) width: u32,
     pub(super) height: u32,
-    // Pixels are converted once from MuPDF's RGB pixmap into Softbuffer's
-    // 0x00RRGGBB representation. The same cache serves normal frames and
-    // restoring small outline damage regions.
-    pixels: Vec<u32>,
-    inverted: bool,
+    // Keep MuPDF's pixel buffer and pack it directly into the window buffer.
+    pixmap: Pixmap,
+    stride: usize,
+    components: usize,
     pub(super) bold_text: bool,
     pub(super) crop_enabled: bool,
     // Mapping from MuPDF page coordinates to this cached pixmap. These values
@@ -41,17 +41,6 @@ pub(super) struct PageBitmap {
     pub(super) single_page_scale: f32,
     pub(super) page_to_bitmap_x: f32,
     pub(super) page_to_bitmap_y: f32,
-}
-
-impl PageBitmap {
-    pub(super) fn set_inverted(&mut self, inverted: bool) {
-        if self.inverted != inverted {
-            for pixel in &mut self.pixels {
-                *pixel ^= RGB_INVERT_MASK;
-            }
-            self.inverted = inverted;
-        }
-    }
 }
 
 /// Estimate the printed-content rectangle from a tiny grayscale page render.
@@ -239,13 +228,21 @@ pub(super) fn render_page(
 
     let width = pixmap.width();
     let height = pixmap.height();
-    let pixels = pack_rgb_pixels(
-        pixmap.samples(),
-        width as usize,
-        height as usize,
-        pixmap.n() as usize,
-        usize::try_from(pixmap.stride())?,
-    )?;
+    let stride = usize::try_from(pixmap.stride())?;
+    let components = usize::from(pixmap.n());
+    if components < 3 {
+        return Err(format!("expected RGB pixmap, got {components} components").into());
+    }
+
+    let row_bytes = (width as usize)
+        .checked_mul(components)
+        .ok_or("pixmap row dimensions overflow")?;
+    let expected_len = stride
+        .checked_mul(height as usize)
+        .ok_or("pixmap dimensions overflow")?;
+    if stride < row_bytes || pixmap.samples().len() < expected_len {
+        return Err("MuPDF returned an incomplete pixmap".into());
+    }
 
     Ok(PageBitmap {
         page: page_index,
@@ -253,8 +250,9 @@ pub(super) fn render_page(
         viewport_height,
         width,
         height,
-        pixels,
-        inverted: false,
+        pixmap,
+        stride,
+        components,
         bold_text,
         crop_enabled,
         scale,
@@ -262,56 +260,6 @@ pub(super) fn render_page(
         page_to_bitmap_x,
         page_to_bitmap_y,
     })
-}
-
-fn pack_rgb_pixels(
-    samples: &[u8],
-    width: usize,
-    height: usize,
-    components: usize,
-    stride: usize,
-) -> Result<Vec<u32>, Box<dyn Error>> {
-    if components < 3 {
-        return Err(format!("expected RGB pixmap, got {components} components").into());
-    }
-
-    let expected_len = stride
-        .checked_mul(height)
-        .ok_or("pixmap dimensions overflow")?;
-    let row_bytes = width
-        .checked_mul(components)
-        .ok_or("pixmap row dimensions overflow")?;
-    if stride < row_bytes || samples.len() < expected_len {
-        return Err("MuPDF returned an incomplete pixmap".into());
-    }
-
-    let pixel_count = width
-        .checked_mul(height)
-        .ok_or("pixmap dimensions overflow")?;
-    let mut pixels = Vec::with_capacity(pixel_count);
-    if pixel_count == 0 {
-        return Ok(pixels);
-    }
-
-    let rows = samples[..expected_len].chunks_exact(stride);
-    if components == 3 {
-        for row in rows {
-            pixels.extend(row[..row_bytes].chunks_exact(3).map(|rgb| {
-                (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2])
-            }));
-        }
-    } else {
-        for row in rows {
-            for pixel in row[..row_bytes].chunks_exact(components) {
-                let red = u32::from(pixel[0]);
-                let green = u32::from(pixel[1]);
-                let blue = u32::from(pixel[2]);
-                pixels.push((red << 16) | (green << 8) | blue);
-            }
-        }
-    }
-
-    Ok(pixels)
 }
 
 pub(super) fn book_companion_page_index(page_index: usize, page_count: usize) -> Option<usize> {
@@ -455,20 +403,74 @@ pub(super) fn blit_page_at(
     cached: &PageBitmap,
     offset_x: usize,
     offset_y: usize,
+    inverted: bool,
 ) {
-    let page_width = cached.width as usize;
-    let page_height = cached.height as usize;
     if offset_x >= buffer_width || offset_y >= buffer_height {
         return;
     }
-    let copy_width = page_width.min(buffer_width - offset_x);
-    let copy_height = page_height.min(buffer_height - offset_y);
+    let copy_width = (cached.width as usize).min(buffer_width - offset_x);
+    let copy_height = (cached.height as usize).min(buffer_height - offset_y);
+    if copy_width == 0 || copy_height == 0 {
+        return;
+    }
 
-    for y in 0..copy_height {
-        let source_start = y * page_width;
-        let destination_start = (offset_y + y) * buffer_width + offset_x;
-        pixels[destination_start..destination_start + copy_width]
-            .copy_from_slice(&cached.pixels[source_start..source_start + copy_width]);
+    let destination = &mut pixels[offset_y * buffer_width..(offset_y + copy_height) * buffer_width];
+    blit_page_rows(destination, buffer_width, cached, offset_x, 0, 0, copy_width, inverted);
+}
+
+pub(super) fn restore_page_rect(
+    pixels: &mut [u32],
+    buffer_width: usize,
+    page: &PageBitmap,
+    offset: (usize, usize),
+    rect: BufferRect,
+    inverted: bool,
+) {
+    let (page_x, page_y) = offset;
+    let x = page_x.max(rect.x as usize);
+    let y = page_y.max(rect.y as usize);
+    let right = (page_x + page.width as usize).min(rect.x as usize + rect.width.get() as usize);
+    let bottom = (page_y + page.height as usize).min(rect.y as usize + rect.height.get() as usize);
+    if x < right && y < bottom {
+        blit_page_rows(
+            &mut pixels[y * buffer_width..bottom * buffer_width],
+            buffer_width, page, x, x - page_x, y - page_y, right - x, inverted,
+        );
+    }
+}
+
+#[inline]
+fn blit_page_rows(
+    destination: &mut [u32],
+    buffer_width: usize,
+    page: &PageBitmap,
+    x: usize,
+    source_x: usize,
+    source_y: usize,
+    copy_width: usize,
+    inverted: bool,
+) {
+    let invert_mask = if inverted { RGB_INVERT_MASK } else { 0 };
+    let samples = page.pixmap.samples();
+    let source_start = source_x * page.components;
+    let source_end = source_start + copy_width * page.components;
+    let source_rows = samples[source_y * page.stride..].chunks_exact(page.stride);
+    for (row, source) in destination.chunks_exact_mut(buffer_width).zip(source_rows) {
+        let target = &mut row[x..x + copy_width];
+        let source = &source[source_start..source_end];
+        if page.components == 3 {
+            pack_rgb_row(target, source.chunks_exact(3), invert_mask);
+        } else {
+            pack_rgb_row(target, source.chunks_exact(page.components), invert_mask);
+        }
+    }
+}
+
+#[inline]
+fn pack_rgb_row(target: &mut [u32], source: std::slice::ChunksExact<'_, u8>, invert_mask: u32) {
+    for (pixel, rgb) in target.iter_mut().zip(source) {
+        let packed = (u32::from(rgb[0]) << 16) | (u32::from(rgb[1]) << 8) | u32::from(rgb[2]);
+        *pixel = packed ^ invert_mask;
     }
 }
 
@@ -477,25 +479,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rgb_packing_skips_row_padding() {
-        let samples = [
-            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xFF, 0xFF,
-            0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44, 0xFF, 0xFF,
-        ];
-        let pixels = pack_rgb_pixels(&samples, 2, 2, 3, 8).unwrap();
-        assert_eq!(pixels, [0x0012_3456, 0x0078_9ABC, 0x00DE_F011, 0x0022_3344]);
+    fn rgb_packing_writes_only_the_destination_pixels() {
+        let samples = [0x12, 0x34, 0x56, 0xFF, 0xFF, 0xFF];
+        let mut pixels = [0];
+        pack_rgb_row(&mut pixels, samples.chunks_exact(3), 0);
+        assert_eq!(pixels, [0x0012_3456]);
     }
 
     #[test]
     fn rgb_packing_ignores_extra_components() {
         let samples = [0x12, 0x34, 0x56, 0xFF, 0x78, 0x9A, 0xBC, 0xFF];
-        let pixels = pack_rgb_pixels(&samples, 2, 1, 4, 8).unwrap();
+        let mut pixels = [0; 2];
+        pack_rgb_row(&mut pixels, samples.chunks_exact(4), 0);
         assert_eq!(pixels, [0x0012_3456, 0x0078_9ABC]);
     }
 
     #[test]
-    fn rgb_packing_accepts_empty_rows_with_zero_stride() {
-        assert!(pack_rgb_pixels(&[], 0, 2, 3, 0).unwrap().is_empty());
+    fn empty_pixmap_leaves_the_window_buffer_alone() {
+        let page = test_page_bitmap(0, 0, 2, &[]);
+        let mut pixels = [0x0012_3456];
+        blit_page_at(&mut pixels, 1, 1, &page, 0, 0, false);
+        assert_eq!(pixels, [0x0012_3456]);
     }
 
     #[test]
@@ -558,26 +562,62 @@ mod tests {
         assert!(spread_dimensions_fit(480, 640, 480, 640, 1044, 700));
     }
 
-    #[test]
-    fn inverted_page_cache_can_be_toggled_without_rerendering() {
-        let mut page = PageBitmap {
-            page: 0,
-            viewport_width: 1,
-            viewport_height: 1,
-            width: 1,
-            height: 1,
-            pixels: vec![0x0012_3456],
-            inverted: false,
+    fn test_page_bitmap(page: usize, width: u32, height: u32, samples: &[u8]) -> PageBitmap {
+        let mut pixmap = Pixmap::new_with_w_h(
+            &Colorspace::device_rgb(),
+            width as i32,
+            height as i32,
+            false,
+        )
+        .unwrap();
+        pixmap.samples_mut().copy_from_slice(samples);
+        PageBitmap {
+            page,
+            viewport_width: width,
+            viewport_height: height,
+            width,
+            height,
+            stride: usize::try_from(pixmap.stride()).unwrap(),
+            components: usize::from(pixmap.n()),
+            pixmap,
             bold_text: false,
             crop_enabled: false,
             scale: 1.0,
             single_page_scale: 1.0,
             page_to_bitmap_x: 0.0,
             page_to_bitmap_y: 0.0,
-        };
-        page.set_inverted(true);
-        assert_eq!(page.pixels, vec![0x00ED_CBA9]);
-        page.set_inverted(false);
-        assert_eq!(page.pixels, vec![0x0012_3456]);
+        }
+    }
+
+    #[test]
+    fn page_blit_clips_each_row_to_the_window() {
+        let samples = [
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC,
+            0xDE, 0xF0, 0x11, 0x22, 0x33, 0x44,
+        ];
+        let page = test_page_bitmap(0, 2, 2, &samples);
+        let mut pixels = [0; 6];
+        blit_page_at(&mut pixels, 2, 3, &page, 1, 1, false);
+        assert_eq!(pixels, [0, 0, 0, 0x0012_3456, 0, 0x00DE_F011]);
+        blit_page_at(&mut pixels[..4], 2, 2, &page, 1, 1, true);
+        assert_eq!(pixels[3], 0x00ED_CBA9);
+    }
+
+    #[test]
+    fn book_view_blits_both_pages_with_the_requested_inversion() {
+        let left = test_page_bitmap(0, 1, 1, &[0x12, 0x34, 0x56]);
+        let right = test_page_bitmap(1, 1, 1, &[0x78, 0x9A, 0xBC]);
+        let mut buffer = [0; 32];
+        let width = buffer.len();
+        let (left_x, left_y) = page_offset_for(&left, &right, Some(&left), width, 1);
+        let (right_x, right_y) = page_offset_for(&right, &right, Some(&left), width, 1);
+        for inverted in [false, true, false] {
+            blit_page_at(&mut buffer, width, 1, &left, left_x, left_y, inverted);
+            blit_page_at(&mut buffer, width, 1, &right, right_x, right_y, inverted);
+            let mask = if inverted { RGB_INVERT_MASK } else { 0 };
+            assert_eq!(buffer[1], 0x0012_3456 ^ mask);
+            assert_eq!(buffer[30], 0x0078_9ABC ^ mask);
+            assert_eq!(buffer[2..30], [0; 28]);
+        }
     }
 }
